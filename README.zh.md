@@ -46,14 +46,27 @@ dsh -V
 dsh ≥ 0.1.7-alpha.1（当前代）直接安装默认分支上的最新插件，**不需要加 `#<tag>`**：
 
 ```sh
-dsh plugin add --profile web github:CJYLZS/dsh-remote-development
+dsh plugin --profile web add github:CJYLZS/dsh-remote-development
 ```
+
+`--profile` 是 `plugin` 命令自己的选项，必须写在 pnpm 动词**之前**。动词写在前面会被原样转发给 pnpm，启动即报 `required option '--profile <name>' not specified`。
 
 只有旧一代宿主仍需锁定 ref：dsh 0.1.2-rc.1 – 0.1.5-rc.x 对应 v0.1.x，在该命令后追加 `#v0.1.0` 即可。配对关系见[兼容性](#兼容性)。
 
 `lib/` 构建产物已入库，从 GitHub 安装无需构建，也不会触发 pnpm 对 `prepare` 脚本的 `allowBuilds` 拦截。profile 的 `package.json` 记录你安装的内容。
 
-彻底移除：`dsh plugin remove --profile web dsh-remote-development`。
+### 更新
+
+`github:` 依赖在 profile 的 lockfile 里被解析成确切 commit，因此普通重装仍会沿用旧 commit。用下面任意一条切到默认分支最新：
+
+```sh
+dsh plugin --profile web update dsh-remote-development
+dsh plugin --profile web add github:CJYLZS/dsh-remote-development   # specifier 未变时等价
+```
+
+两条都会把 lockfile 重写到默认分支的头。之后重启 harness 生效。若想固定到某个发布版本，直接写 tag：`github:CJYLZS/dsh-remote-development#v0.2.1`。
+
+彻底移除：`dsh plugin --profile web remove dsh-remote-development`。
 
 <a id="desktop"></a>
 ### Desktop
@@ -61,13 +74,13 @@ dsh plugin add --profile web github:CJYLZS/dsh-remote-development
 Desktop 只内置当前一代 dsh，不存在低版本，没有需要配对的旧宿主、也不需要选 ref，直接安装即可：
 
 ```sh
-dsh plugin add --profile desktop github:CJYLZS/dsh-remote-development
+dsh plugin --profile desktop add github:CJYLZS/dsh-remote-development
 ```
 
 请使用 Desktop 自带的 `dsh`：它位于安装目录下的 `resources\runtime\cli\bin`（Windows 为 `dsh.cmd`，macOS 为 `bin/dsh`）。以 Windows 为例，命令为：
 
 ```
-<安装目录>\resources\runtime\cli\bin\dsh.cmd plugin add --profile desktop github:CJYLZS/dsh-remote-development
+<安装目录>\resources\runtime\cli\bin\dsh.cmd plugin --profile desktop add github:CJYLZS/dsh-remote-development
 ```
 
 npm 安装的 `dsh` 无法管理 desktop profile。请先启动一次 Desktop 以初始化其 profile，完全退出应用后执行上述命令，再重新打开 Desktop 即可使用该插件。
@@ -78,7 +91,7 @@ npm 安装的 `dsh` 无法管理 desktop profile。请先启动一次 Desktop �
 cd dsh-remote-development
 pnpm install          # 自包含 workspace；store 位于 .pnpm-store/
 pnpm run build        # 产出 lib/index.js（宿主半）与 lib/client.js（浏览器半）
-dsh plugin add --profile web link:/absolute/path/to/dsh-remote-development
+dsh plugin --profile web add link:/absolute/path/to/dsh-remote-development
 ```
 
 `link:` 安装把 profile 指向检出目录，之后每次 `pnpm run build` 重启 harness 即生效，无需重新 add。

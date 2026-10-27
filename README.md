@@ -46,14 +46,27 @@ dsh -V
 For dsh ≥ 0.1.7-alpha.1 (the current generation) install the latest plugin straight from the default branch — **no `#<tag>` ref is needed**:
 
 ```sh
-dsh plugin add --profile web github:CJYLZS/dsh-remote-development
+dsh plugin --profile web add github:CJYLZS/dsh-remote-development
 ```
+
+`--profile` is a flag of the `plugin` command, so it goes **before** the pnpm verb. A verb placed first is forwarded to pnpm verbatim and the launch fails with `required option '--profile <name>' not specified`.
 
 Only the older generation still needs a pinned ref: dsh 0.1.2-rc.1 – 0.1.5-rc.x is served by v0.1.x, so append `#v0.1.0` to that command. See [Compatibility](#compatibility) for the pairing.
 
 The built `lib/` is committed, so a GitHub install needs no build step and never hits pnpm's `allowBuilds` gate for `prepare` scripts. The profile's `package.json` records what you installed.
 
-To remove the plugin, `dsh plugin remove --profile web dsh-remote-development`.
+### Update
+
+A `github:` dependency is resolved to an exact commit in the profile's lockfile, so a plain reinstall keeps serving the old commit. Move to the current default branch either way:
+
+```sh
+dsh plugin --profile web update dsh-remote-development
+dsh plugin --profile web add github:CJYLZS/dsh-remote-development   # equivalent when the specifier is unchanged
+```
+
+Either command rewrites the lockfile to the head of the default branch. Restart the harness afterwards. To pin a specific release instead, name the tag: `github:CJYLZS/dsh-remote-development#v0.2.1`.
+
+To remove the plugin, `dsh plugin --profile web remove dsh-remote-development`.
 
 <a id="desktop"></a>
 ### Desktop
@@ -61,13 +74,13 @@ To remove the plugin, `dsh plugin remove --profile web dsh-remote-development`.
 Desktop ships only the current dsh generation: there is no older version to pair with and nothing to pin, so install directly:
 
 ```sh
-dsh plugin add --profile desktop github:CJYLZS/dsh-remote-development
+dsh plugin --profile desktop add github:CJYLZS/dsh-remote-development
 ```
 
 Use the `dsh` bundled with Desktop. It lives under the installation directory at `resources\runtime\cli\bin` (`dsh.cmd` on Windows, `bin/dsh` on macOS), so on Windows the command above becomes:
 
 ```
-<installation directory>\resources\runtime\cli\bin\dsh.cmd plugin add --profile desktop github:CJYLZS/dsh-remote-development
+<installation directory>\resources\runtime\cli\bin\dsh.cmd plugin --profile desktop add github:CJYLZS/dsh-remote-development
 ```
 
 An npm-installed `dsh` cannot manage the desktop profile. Launch Desktop once so it initializes its profile, fully quit the application, run the command, then reopen Desktop to use the plugin.
@@ -78,7 +91,7 @@ For development, link a local checkout instead:
 cd dsh-remote-development
 pnpm install          # self-contained workspace; store lives in .pnpm-store/
 pnpm run build        # emits lib/index.js (host) and lib/client.js (browser)
-dsh plugin add --profile web link:/absolute/path/to/dsh-remote-development
+dsh plugin --profile web add link:/absolute/path/to/dsh-remote-development
 ```
 
 A `link:` install points the profile at the checkout directory, so later `pnpm run build` runs apply on the next harness restart without re-adding.
