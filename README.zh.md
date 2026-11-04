@@ -2,6 +2,8 @@
 
 [English](README.md) | 中文
 
+[![收录于 dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/zh/plugins/cjylzs/dsh-remote-development)
+
 <img src="docs/img/preview_zh.png" alt="DeepSeek Harness Web GUI 中的 dsh-remote-development：远程工作区会话与右侧文档预览" width="100%">
 
 <p align="center">
