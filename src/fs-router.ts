@@ -25,9 +25,14 @@ import type { MachineRef } from './world.ts'
 import { unconfiguredMachineMessage } from './world.ts'
 import { listRemoteDir, lstatPath, readRemoteBytes, readRemoteByteWindow, readRemoteText, statPath, streamRemoteText, editRemoteText, writeRemoteText } from './remote-io.ts'
 import { relUnder } from './paths.ts'
+import { toWindowsPath } from './wsl.ts'
+import type { WslRuntime } from './wsl.ts'
 
 /** targetKey namespace marker for remote targets (opaque to consumers). */
 const KEY_PREFIX = 'rdv:'
+
+/** The inherited local config plus the WSL view of this host's drives. */
+export type RoutingFsConfig = LocalFsConfig & { wsl?: WslRuntime }
 
 /** The machine + path pair a remote target key decodes to. */
 interface RemoteKey {
@@ -40,6 +45,7 @@ export class RoutingFileSystem extends SandboxedFileSystem {
   private readonly world: RemoteWorld
   private readonly opTimeoutMs: number
   private readonly maxFileBytes: number
+  private readonly wsl: WslRuntime | undefined
   private readonly remoteLocks = new Map<string, Promise<unknown>>()
 
   /**
@@ -47,19 +53,34 @@ export class RoutingFileSystem extends SandboxedFileSystem {
    * @param world - the remote world coordinator.
    * @param opTimeoutMs - per-SFTP-operation deadline.
    * @param maxFileBytes - remote read byte cap (0 = unbounded).
-   * @param baseConfig - the inherited local backend's config (defaults).
+   * @param baseConfig - the inherited local backend's config (defaults) and
+   *   the WSL runtime whose `/mnt/<drive>` spellings the local backend accepts.
    */
   constructor(
     ctx: Context,
     world: RemoteWorld,
     opTimeoutMs: number,
     maxFileBytes: number,
-    baseConfig: LocalFsConfig = { cwd: process.cwd() },
+    baseConfig: RoutingFsConfig = { cwd: process.cwd() },
   ) {
     super(ctx, baseConfig)
     this.world = world
     this.opTimeoutMs = opTimeoutMs
     this.maxFileBytes = maxFileBytes
+    this.wsl = baseConfig.wsl
+  }
+
+  /**
+   * Translate a WSL path spelling into the Windows path that addresses the
+   * same file, so the model can hand `read`/`write`/`edit` a path it saw in
+   * bash output. Only drvfs mounts (`/mnt/<letter>/…`) have a native path;
+   * Linux-only paths stay as they are and resolve locally (and fail there).
+   * @param p - the model-supplied path.
+   * @returns the Windows spelling when one exists, else the input.
+   */
+  private aliasWslPath(p: string): string {
+    if (this.wsl === undefined || !p.startsWith('/mnt/')) return p
+    return toWindowsPath(p) ?? p
   }
 
   /**
@@ -132,8 +153,9 @@ export class RoutingFileSystem extends SandboxedFileSystem {
   }
 
   override async resolve(p: string, opts?: { cwd?: string; signal?: AbortSignal }): Promise<FsTarget> {
-    const route = this.routeOf(p, opts?.cwd)
-    if (!route) return super.resolve(p, opts)
+    const aliased = this.aliasWslPath(p)
+    const route = this.routeOf(aliased, opts?.cwd)
+    if (!route) return super.resolve(aliased, opts)
     return {
       targetKey: RoutingFileSystem.keyOf(route.machine.machine.id, route.remotePath),
       displayPath: route.remotePath,
@@ -170,8 +192,9 @@ export class RoutingFileSystem extends SandboxedFileSystem {
   }
 
   override async lstat(p: string, opts?: { cwd?: string }, signal?: AbortSignal): Promise<FsPathInfo | undefined> {
-    const route = this.routeOf(p, opts?.cwd)
-    if (!route) return super.lstat(p, opts, signal)
+    const aliased = this.aliasWslPath(p)
+    const route = this.routeOf(aliased, opts?.cwd)
+    if (!route) return super.lstat(aliased, opts, signal)
     return lstatPath(await this.sftpFor(route.machine), route.remotePath, signal, this.opTimeoutMs)
   }
 

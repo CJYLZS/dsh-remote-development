@@ -17,13 +17,16 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent'
 import { RemoteWorld } from './world.ts'
 import { remoteBasename } from './paths.ts'
+import { toWslPath } from './wsl.ts'
+import type { WslRuntime } from './wsl.ts'
 
 /**
  * Register the prompt section and the per-agent cwd override.
  * @param ctx - plugin context.
  * @param world - the remote world coordinator.
+ * @param wsl - the WSL runtime, when local Windows sessions get a WSL shell.
  */
-export function registerPrompt(ctx: Context, world: RemoteWorld): void {
+export function registerPrompt(ctx: Context, world: RemoteWorld, wsl?: WslRuntime): void {
   ctx.systemPrompt.section({
     name: 'dsh-remote-development',
     order: 88,
@@ -32,7 +35,7 @@ export function registerPrompt(ctx: Context, world: RemoteWorld): void {
       const cwd = agent?.session?.header?.cwd
       if (!cwd) return ''
       const local = world.classifyHostPath(cwd)
-      if (local.kind !== 'remote') return ''
+      if (local.kind !== 'remote') return wslSection(cwd, wsl)
       const anchor = local.route.anchor
       const machine = world.machineForAnchor(anchor)
       if (!machine) {
@@ -89,4 +92,27 @@ export function registerPrompt(ctx: Context, world: RemoteWorld): void {
   for (const agent of ctx.agents.list()) install(agent)
   ctx.on('agent/created', ({ agent }) => { install(agent) })
   ctx.on('agent/disposed', ({ agent }) => { dispose(agent) })
+}
+
+/**
+ * The section a local Windows session sees when its `bash` tool runs in WSL.
+ * It states the dialect split, the two spellings of the same workspace, and
+ * the two habits the old PowerShell route forced on the model (wrapping in
+ * `wsl.exe`, writing scripts to recover output) that no longer apply.
+ * @param cwd - the session's Windows workspace directory.
+ * @param wsl - the WSL runtime, when one was resolved.
+ * @returns the section text, empty when WSL does not apply.
+ */
+function wslSection(cwd: string, wsl: WslRuntime | undefined): string {
+  if (wsl === undefined || process.platform !== 'win32') return ''
+  const linux = toWslPath(cwd)
+  if (linux === null) return ''
+  return [
+    '## WSL shell',
+    `This Windows workspace is also reachable from WSL (distro: ${wsl.distro}). The bash tool runs inside WSL rather than PowerShell, starting in ${linux}.`,
+    'The pwsh tool keeps running Windows PowerShell; both tools see the same files through their own paths.',
+    `File tools use the Windows path ${cwd}; they also accept the WSL spelling ${linux} (and /mnt/<drive>/... in general).`,
+    'Run Linux commands by calling bash directly: do not wrap them in wsl.exe, and do not write a helper script just to recover output — bash already returns UTF-8 output and the real exit code.',
+    'WSL commands run outside the Windows sandbox, so they are available only while the session is in danger-full-access mode.',
+  ].join('\n')
 }

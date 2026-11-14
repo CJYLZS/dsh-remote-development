@@ -12,6 +12,7 @@ import { RemoteWorld } from './world.ts'
 import type { MachineRef } from './world.ts'
 import type { Machine, MachineInput } from './registry.ts'
 import { normalizeRemotePath, remoteBasename, shortHash } from './paths.ts'
+import type { WslRuntime } from './wsl.ts'
 
 const ROUTE_PREFIX = '/dsh-remote-development'
 const BODY_LIMIT_BYTES = 256 * 1024
@@ -220,8 +221,9 @@ export function machineFromBody(body: Record<string, unknown>): MachineInput {
  * @param ctx - plugin context (effects scope the disposers).
  * @param webServer - the running web server.
  * @param world - the remote world coordinator.
+ * @param wsl - the resolved WSL runtime, reported by the diagnostics route.
  */
-export function registerRoutes(ctx: Context, webServer: WebServer, world: RemoteWorld): void {
+export function registerRoutes(ctx: Context, webServer: WebServer, world: RemoteWorld, wsl?: WslRuntime): void {
 
   // Every remote operation names its machine explicitly — there is no
   // implicit default target. A missing or unknown machineId is an error,
@@ -237,6 +239,16 @@ export function registerRoutes(ctx: Context, webServer: WebServer, world: Remote
   }
 
   const routes = [
+    {
+      kind: 'exact' as const,
+      path: `${ROUTE_PREFIX}/wsl`,
+      handler: async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+        if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+        return sendJson(res, 200, wsl === undefined
+          ? { ok: true, enabled: false, distro: '', distros: [] }
+          : { ok: true, enabled: true, distro: wsl.distro, distros: [...wsl.detection.distros] })
+      },
+    },
     {
       kind: 'exact' as const,
       path: `${ROUTE_PREFIX}/machines`,

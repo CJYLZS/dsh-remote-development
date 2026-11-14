@@ -33,6 +33,7 @@ function baseConfig(anchorRoot: string): Config {
     auditLog: false,
     anchorRoot,
     remoteRipgrep: 'rg',
+    wsl: { enabled: false, distro: '' },
   }
 }
 
@@ -72,6 +73,26 @@ test('a local session on win32 denies the plugin-added bash tool', () => {
   try {
     const deny = denyListFor(world, tmpdir(), (name) => ['bash', 'persistent-bash'].includes(name), 'win32')
     assert.deepEqual(deny, ['bash'])
+  } finally {
+    cleanup()
+  }
+})
+
+test('a local session on win32 with WSL keeps bash: that tool runs inside WSL', () => {
+  const { world, cleanup } = remoteWorld()
+  try {
+    const deny = denyListFor(world, tmpdir(), (name) => ['bash', 'persistent-bash'].includes(name), 'win32', true)
+    assert.deepEqual(deny, [])
+  } finally {
+    cleanup()
+  }
+})
+
+test('WSL never loosens a remote session: pwsh is still denied there', () => {
+  const { world, anchorDir, cleanup } = remoteWorld()
+  try {
+    const deny = denyListFor(world, anchorDir, (name) => ['pwsh', 'bash'].includes(name), 'win32', true)
+    assert.deepEqual(deny, ['pwsh'])
   } finally {
     cleanup()
   }

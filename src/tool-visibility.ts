@@ -29,6 +29,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-tools'
 import { RemoteWorld } from './world.ts'
+import type { WslRuntime } from './wsl.ts'
 
 /**
  * The reserved PTC presentation transport. Spelled as a literal on purpose:
@@ -48,6 +49,8 @@ const PTC_TRANSPORT_NAME = 'run_code'
  *   restriction API rejects unknown names).
  * @param localPlatform - the host platform: the local-session deny applies
  *   only where the local dialect is pwsh and the plugin's patch added bash.
+ * @param wslAvailable - whether this Windows host resolved a WSL runtime; with
+ *   one, a local Windows session keeps `bash` because it runs inside WSL.
  * @returns the tool names to deny, empty when no restriction applies.
  */
 export function denyListFor(
@@ -55,12 +58,13 @@ export function denyListFor(
   cwd: string | undefined,
   registered: (name: string) => boolean,
   localPlatform: NodeJS.Platform,
+  wslAvailable = false,
 ): string[] {
   if (!cwd) return []
   if (world.classifyHostPath(cwd).kind === 'remote') {
     return ['pwsh'].filter(registered)
   }
-  if (localPlatform === 'win32') return ['bash'].filter(registered)
+  if (localPlatform === 'win32') return wslAvailable ? [] : ['bash'].filter(registered)
   return []
 }
 
@@ -135,7 +139,7 @@ export function keepRemoteSessionCallable(
  * @param ctx - plugin context.
  * @param world - the remote world coordinator.
  */
-export function registerToolVisibility(ctx: Context, world: RemoteWorld): void {
+export function registerToolVisibility(ctx: Context, world: RemoteWorld, wsl?: WslRuntime): void {
   const fibers = new Map<Agent, ReturnType<Context['inject']>>()
   const install = (agent: Agent): void => {
     if (fibers.has(agent)) return
@@ -147,6 +151,7 @@ export function registerToolVisibility(ctx: Context, world: RemoteWorld): void {
         cwd,
         (name) => scope.tools.get(name) !== undefined,
         process.platform,
+        wsl !== undefined,
       )
       // An empty deny list must not register: the restriction API treats an
       // empty filter as a configuration bug and fails loud.

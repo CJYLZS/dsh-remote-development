@@ -125,6 +125,20 @@ dsh 在 0.1.7-alpha.1 对 shell seam 做了两处破坏性改动，都没有保�
 
 其底层机制：设置远程工作区会在 `$DSH_HOME/remote-workspaces/<host>-<user>-<port>/<basename>` 下创建一个**锚点**——一个真实本地目录，元数据记录远程坐标。不存在「当前机器」或默认目标，锚点独自决定其会话工具的执行位置。若该机器随后被删除，工作区上的操作会以明确的「机器已失配（no longer configured）」错误失败，而不是悄悄换到别的机器执行——重新添加机器即可恢复，或删除该工作区目录。
 
+<a id="windows-wsl"></a>
+## Windows + WSL
+
+Windows 工作区不必离开会话就能把 WSL 当作第二个 shell：只要装了 WSL 发行版（且 `wsl.enabled` 打开，默认打开），`bash` 工具就在 WSL 里执行，`pwsh` 仍在 Windows PowerShell 里执行，两者操作同一批文件。
+
+- **直连传输。** `wsl.exe` 以 `-e` 启动 `bash -c <脚本>`：`-e` 让 WSL 不插入它自己的默认 shell（用 `--` 时那个 shell 会先把脚本重新解析一遍，`$DSH_*` 与命令内赋值的变量都会在 bash 看到之前被展开），配合 `WSL_UTF8=1` 与脚本内 `cd`，命令不经 PowerShell、也不经任何中间 shell。这一下拿掉了整条旧工作链：没有按 UTF-16 解码出的乱码诊断，没有 stderr 被包成 `NativeCommandError`，没有多层引号转义，也不需要「写脚本 → 重定向到文件 → 再读回来」；Linux 退出码就是工具的退出码。
+- **路径映射。** 工作区 `D:\code\app` 在 `bash` 里是 `/mnt/d/code/app`；文件工具两种写法都接受，所以从命令输出里复制出来的路径可以直接用于 `read`/`write`/`edit`。
+- **方言如何判定。** shell 接缝本身不带方言，插件因此贡献一个受管的 `DSH_SHELL_TOOL` 环境事实，记录每次执行背后的工具名；路由执行器从已解析 spec 的 `dshEnv` 里读到它，把 `bash` 调用送进 WSL、把 `pwsh` 留在 PowerShell。
+- **WSL 里的 `DSH_*`。** 每次 `bash` 调用导出的环境由受管快照重建：`DSH_HOME`、`DSH_PROFILE_DIR` 这类盘符路径改写成 `/mnt/<drive>` 拼法，`DSH_SHELL`、`DSH_SESSION_ID`、`DSH_SHELL_TOOL`、`DSH_WEB_URL`、`DSH_PROFILE` 以及任何不含路径的事实原样传入；`DSH_INSTALL_DIR` 与 `DSH_NODE_EXECUTABLE` 指向 Windows 侧的 asar 归档和可执行文件，Linux 里没有对应物，因此不导出。`wsl.exe` 启动前会剔除宿主的 `DSH_*`，即使 `WSLENV` 列出了某个键，陈旧的会话值也进不来；调用方经 `env` 传入的普通变量不受影响，照原样导出。
+- **沙箱边界。** WSL 无法在 Windows 沙箱内运行（低完整性下 `wsl.exe` 被拒绝），插件不会悄悄放弃约束：read-only / workspace-write 会话里的 `bash` 调用会以该原因失败，只有 `danger-full-access` 才会真正进入 WSL。另外 WSL 能看到它挂载的所有盘，而不只是工作区。
+- **范围。** 这里覆盖的是文件留在 Windows 盘上的工作区。仓库本身位于 Linux 文件系统（`~/…`）时，仍需要 SSH 远程工作区或原生 WSL 工作区，后者留待后续。
+
+配置：`wsl.enabled`（默认 `true`）与 `wsl.distro`（留空 = WSL 默认发行版）。
+
 -----
 
 <a id="理解设计"></a>
@@ -135,7 +149,7 @@ dsh 在 0.1.7-alpha.1 对 shell seam 做了两处破坏性改动，都没有保�
 - `RoutingFileSystem`（替换沙箱文件系统）——路径解析到远程根的读写、编辑、列目录经 SFTP 完成；其余调用经 `super()` 委托本地基座。
 - `RoutingSubprocessRuntime`（替换本地子进程运行时）——以锚点为 cwd 的 spawn 在远程主机上经 SSH exec 通道执行；搜索工具使用的打包 ripgrep 会被改写为远程 `rg` 二进制。路由只看工作目录，所有宿主平台行为一致。
 - `RoutingBashExecutor` / `RoutingPwshExecutor`（替换沙箱 bash/pwsh 执行器）——工作目录在锚点下的命令经远程 `bash -c` 执行；后台进程通过进程组 kill 协议拿到真实远程 PID。宿主平台决定挂载哪个执行器——只有**本地回退**与平台相关（POSIX 用本地 bash，Windows 用本地 pwsh）；远程方言始终由远程主机的 POSIX shell 决定。
-- **按 agent 的工具可见性。** patch 同时挂载两套 shell 工具栈，并按会话安装作用域限制，隐藏该会话工作区不应使用的方言：远程会话只见 `bash` 工具（不见 `pwsh`），Windows 本机会话只见 `pwsh`（不见插件补入的 `bash`）。POSIX 本机会话两个世界都用 `bash`，与基础组合一致。远程会话还会自行声明展示模式（`native`）：`run_code` 需要在会话目录所属机器上启动 Node 进程并与它建立控制管道，锚点会话两者都没有，因此在 PTC 模式部署下模型否则只会拿到一个必然失败的工具。
+- **按 agent 的工具可见性。** patch 同时挂载两套 shell 工具栈，并按会话安装作用域限制，隐藏该会话工作区不应使用的方言：远程会话只见 `bash` 工具（不见 `pwsh`）；Windows 本机会话见 `pwsh`，并在 WSL 可用时同时见到插件补入的 `bash`——因为后者跑在 WSL 里。POSIX 本机会话两个世界都用 `bash`，与基础组合一致。远程会话还会自行声明展示模式（`native`）：`run_code` 需要在会话目录所属机器上启动 Node 进程并与它建立控制管道，锚点会话两者都没有，因此在 PTC 模式部署下模型否则只会拿到一个必然失败的工具。
 - **每机器一条共享 SFTP 会话。** SFTP 协议在单一子系统通道上多路复用所有请求，全部文件操作共享一条会话，而不是每次调用开一条（并泄漏）通道——服务器对单连接的会话数有上限，耗尽后所有打开请求都以通道失败告终。
 - **远程工作区在文件树中有标记。** client 会为远程工作区重新着色文件夹图标：host 将每个锚点与其机器的标记颜色（`Machine` 字段，可在设置中编辑）联接，client 把这份清单转成文件树 `data-files-*` 钩子上的属性选择器并以样式表注入。每台机器一个颜色；留空则回退到主题强调色。侧边栏的工作区行没有数据钩子，其规则经行内 `aria-label`（`:has()`）命中，匹配锚点工作区采用目录基名得到的标题。两台机器挂载同一个远程目录时会得到同样的标题，同一条行规则就会把两行都涂成最后一台机器的颜色；因此 host 会为这类锚点定出一个唯一标题（追加机器名，如 `myapp (build-box)`；两台机器同名时退回到远程路径哈希），client 再把工作区改名为该标题。操作者自己改过的标题不会被覆盖；若标题仍然歧义，则该行规则完全不生成，这些行保持主题默认色而不是错色。
 - **远程工作区显示远程路径。** shell 展示工作区目录的位置——文件树的根头部与工作区列表的 hover 卡片——显示的是会话工作目录，而远程工作区的会话工作目录是插件的本地锚点目录。client 维护一张别名表（锚点目录 → 远程路径，与标记颜色共用同一份 `/status` 联接），经 mutation observer 把这些展示文本改写为远程路径，只修改既有文本节点的值，React 的协调器因此保留它拥有的每个元素。底层的 `data-files-*` 坐标保持本地：文件树仍按它们导航。
@@ -163,6 +177,8 @@ dsh 在 0.1.7-alpha.1 对 shell seam 做了两处破坏性改动，都没有保�
 | `remoteRipgrep` | `rg` | 打包 ripgrep 改写到的远程二进制。 |
 | `anchorRoot` | `$DSH_HOME/remote-workspaces` | 锚点目录的根目录。 |
 | `auditLog` | 关闭 | 远程执行的追加式 JSONL 审计。 |
+| `wsl.enabled` | `true` | 在 Windows 本机会话中把 `bash` 工具作为 WSL shell 提供（仅在装有发行版时生效）。 |
+| `wsl.distro` | 空 | 运行使用的发行版；留空则用 WSL 默认发行版。 |
 
 -----
 
@@ -170,7 +186,7 @@ dsh 在 0.1.7-alpha.1 对 shell seam 做了两处破坏性改动，都没有保�
 ## 已知限制与延期工作
 
 - **Windows 远程机延期支持。** 远程机器必须运行 POSIX shell；`uname` 探测会以明确错误拒绝 Windows 目标。适配预留到后续阶段。
-- **Windows 本机支持远程 shell 路由。** Windows 宿主挂载基于 pwsh 的路由执行器：本地工作目录保持沙箱 pwsh 执行器，锚点工作目录跨到远程主机的 bash。模型在远程会话看到 `bash` 工具，本地会话看到 `pwsh` 工具。
+- **Windows 本机支持远程 shell 路由。** Windows 宿主挂载基于 pwsh 的路由执行器：本地工作目录保持沙箱 pwsh 执行器（`bash` 调用则进 WSL），锚点工作目录跨到远程主机的 bash。模型在远程会话看到 `bash` 工具；在本机会话里看到 `pwsh`，WSL 可用时还会看到 `bash`。
 - **不支持持久终端会话。** 终端工具会返回明确的"not supported by dsh-remote-development"错误，而不是让 agent 自行尝试；远程命令请使用 bash 工具。持久 shell 工具仍仅限本地：指向远程工作区的持久工具会以同样错误拒绝。
 - **PTC 模式下远程会话按 native 呈现。** `run_code` 在会话目录所属机器上执行程序，并需要与它之间的控制管道；锚点会话两者都没有（路由 subprocess provider 不提供 control 管道），因此 `mode: ptc` 部署否则只会给出一个必然失败的工具。插件因此让远程会话按 native 呈现，文件与 shell 工具保持可直接调用。若某个 agent preset 已为该作用域声明了展示模式则无法覆盖——此时改为以明确的模型可见理由拒绝 `run_code`。真正的远程程序执行器（远端 Node 加跨 SSH 的控制通道）留待后续，代价是放弃本插件「零远端依赖」的特性。
 - **远程会话不支持 `@` 文件引用。** 远程会话中输入 `@` 会给出单条明确的"暂不支持"候选，而不是静默失败；引用源接口已预留到后续阶段。
@@ -181,7 +197,7 @@ dsh 在 0.1.7-alpha.1 对 shell seam 做了两处破坏性改动，都没有保�
 - **搜索依赖远程 ripgrep。** 远程机器上必须存在 `rg` 二进制（可用 `remoteRipgrep` 配置）；否则搜索工具在远程路径上失败。
 - **不发布 npm。** 从 GitHub 或本地检出安装，见[安装](#安装)。
 - **内建目录选择流是被覆盖而非替换。** 两个目录流注册以不同优先级共存（本插件使用 -1，最低者优先渲染）；卸载本插件后槽位交还给内建选择器。
-- **「本机」页签跟随宿主组合的 picker 能力。** 宿主在启动时解析一次目录选择器后端：WSL 缺少 zenity/kdialog、经 SSH 启动、绑定非回环地址或无显示会话的 Linux 都会组合出 `browse` 后端（只有 `list`/`createDirectory` 原语，没有 OS 选择器）。插件的「本机」页签据此分流——`native` 打开 OS 选择器，`browse` 改用宿主的网页目录浏览器；在此之前的版本「本机」页签硬编码 `pick`，在这类启动下会以 `directory-picker/unavailable` 失败。
+- **「本机」页签跟随宿主组合的 picker 能力。** 宿主在启动时解析一次目录选择器后端：WSL 缺少 zenity/kdialog、经 SSH 启动、绑定非回环地址或无显示会话的 Linux 都会组合出 `browse` 后端（只有 `list`/`createDirectory` 原语，没有 OS 选择器）。插件的「本机」页签据此分流——`native` 打开 OS 选择器，`browse` 改用宿主的网页目录浏览器；在这类组合下 `pick` 会以 `directory-picker/unavailable` 失败，因此页签不调用它。
 - **删除机器后其工作区被有意搁置。** 锚点在机器删除后仍然存在，所有工具面对它都会以同样的「机器已失配」错误拒绝（fs、bash、subprocess，提示词的 `cwd` 变量回退为本地句柄），而不是换一台机器或在本机执行。
 
 -----

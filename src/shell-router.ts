@@ -32,7 +32,7 @@ import { homedir } from 'node:os'
 import { SandboxBashExecutor } from '@deepseek-ai/dsh-bash-sandbox'
 import { SandboxPwshExecutor } from '@deepseek-ai/dsh-pwsh-sandbox'
 import type {
-  CollectedOutput, ShellExecution, ShellExecSpec, ShellProcessRead, ShellProcessStatus, ShellRunResult, ShellSandboxInfo,
+  ShellExecution, ShellExecRequest, ShellExecSpec, ShellProcessRead, ShellProcessStatus, ShellRunResult, ShellSandboxInfo,
 } from '@deepseek-ai/dsh-shell'
 import type { SubprocessOutputReader } from '@deepseek-ai/dsh-subprocess'
 import type { SandboxMode } from '@deepseek-ai/dsh-sandbox'
@@ -42,6 +42,11 @@ import { RemoteWorld } from './world.ts'
 import type { MachineRef } from './world.ts'
 import { unconfiguredMachineMessage } from './world.ts'
 import { shq } from './paths.ts'
+import { RetainedText } from './retained.ts'
+import {
+  SHELL_TOOL_ENV_KEY, WslExecution, WslNeedsFullAccessError, WslPathUnmappableError, composeWslScript, toWslPath, wslEnvironment,
+} from './wsl.ts'
+import type { WslRuntime } from './wsl.ts'
 
 /** Marker written by the cd guard so a failed cd is an infrastructure error. */
 const CD_FAIL_MARKER = '@@RDV_CD_FAIL@@'
@@ -211,110 +216,90 @@ export class RoutingBashExecutor extends SandboxBashExecutor {
 }
 
 /**
+ * Marks a resolved spec whose workdir was translated into WSL's coordinates.
+ * Symbol-keyed so the background-jobs path (which spreads the spec) keeps it,
+ * and so no ordinary spec can collide with it.
+ */
+const WSL_SPEC = Symbol('dsh-remote-development.wsl')
+
+/** `linux`: mapped workdir; `unmappable`: a local workdir WSL has no path for. */
+type WslMark = 'linux' | 'unmappable'
+
+/** A resolved spec carrying the WSL routing mark. */
+type WslMarkedSpec = ShellExecSpec & { readonly [WSL_SPEC]?: WslMark }
+
+/**
  * The win32-host routing executor: local workdirs keep the inherited pwsh
  * executor (confinement, encoding, and settings included); anchor workdirs
- * cross to the remote host's bash.
+ * cross to the remote host's bash; and a `bash` call in a local Windows
+ * workspace crosses into WSL when the plugin resolved a usable distro.
+ *
+ * The dialect signal is the tool name the plugin registers as a managed
+ * `DSH_SHELL_TOOL` environment fact: `shell` calls carry it in the resolved
+ * spec's `dshEnv`, so this executor can tell a `bash` call from a `pwsh` one
+ * even though both share the same service.
  */
 export class RoutingPwshExecutor extends SandboxPwshExecutor {
   private readonly branch: RemoteShellBranch
+  private readonly wsl: WslRuntime | undefined
 
   /**
    * @param ctx - plugin context.
    * @param config - the inherited executor config.
    * @param world - the remote world coordinator.
+   * @param wsl - WSL runtime when this Windows host has a usable distro.
    */
-  constructor(ctx: Context, config: ConstructorParameters<typeof SandboxPwshExecutor>[1], world: RemoteWorld) {
+  constructor(
+    ctx: Context,
+    config: ConstructorParameters<typeof SandboxPwshExecutor>[1],
+    world: RemoteWorld,
+    wsl?: WslRuntime,
+  ) {
     super(ctx, config)
     this.branch = new RemoteShellBranch(world)
+    this.wsl = wsl
+  }
+
+  /**
+   * Resolve the request, then move a `bash` call's local workdir into WSL's
+   * view of it. The marker rides on the spec object, so the background-jobs
+   * path (which spreads the spec) keeps it.
+   */
+  override resolve(request: ShellExecRequest): ShellExecSpec {
+    const spec = super.resolve(request)
+    if (this.wsl === undefined) return spec
+    if (spec.dshEnv?.[SHELL_TOOL_ENV_KEY] !== 'bash') return spec
+    // A remote anchor keeps its remote branch even when the call is a bash one.
+    if (this.branch.routeOf(spec.workdir) !== null) return spec
+    // A workdir the model wrote as an absolute POSIX path is already WSL's
+    // coordinate; `super.resolve` may have mangled it through path.resolve.
+    const linux = request.workdir !== undefined && request.workdir.startsWith('/')
+      ? request.workdir
+      : toWslPath(spec.workdir)
+    if (linux === null) return { ...spec, [WSL_SPEC]: 'unmappable' } as WslMarkedSpec
+    return { ...spec, workdir: linux, [WSL_SPEC]: 'linux' } as WslMarkedSpec
   }
 
   override async execute(spec: ShellExecSpec): Promise<ShellExecution> {
+    const mark = (spec as WslMarkedSpec)[WSL_SPEC]
+    if (mark !== undefined && this.wsl !== undefined) return this.executeWsl(spec, mark)
     const route = this.branch.routeOf(spec.workdir)
     if (!route) return super.execute(spec)
     return this.branch.execute(spec, route, this.sandboxMode)
   }
-}
-
-/**
- * Bounded text retention for one remote stream. Appends decoded chunks, drops
- * the head once the cap is exceeded, and serves both the consuming read cursor
- * and the non-consuming offset readers from the same window, so a read that
- * lost text reports `lossy` instead of silently skipping it.
- */
-class RetainedText {
-  private readonly chunks: string[] = []
-  /** Absolute offset of the retained window's first character. */
-  private base = 0
-  private length = 0
-  private dropped = 0
-
-  /** @param maxChars - retained characters; `<= 0` retains everything. */
-  constructor(private readonly maxChars: number) {}
-
-  /** Absolute offset just past the last character appended. */
-  get end(): number {
-    return this.base + this.length
-  }
-
-  /** Whether truncation ever dropped text from this stream. */
-  get truncated(): boolean {
-    return this.dropped > 0
-  }
 
   /**
-   * Append one decoded chunk, trimming the head to the cap.
-   * @param text - the decoded chunk.
+   * Start one command inside WSL. The Windows sandbox cannot confine `wsl.exe`
+   * (it is refused at low integrity), so the plugin refuses instead of silently
+   * dropping the confinement; a full-access session runs through untouched.
    */
-  append(text: string): void {
-    if (text.length === 0) return
-    this.chunks.push(text)
-    this.length += text.length
-    if (this.maxChars > 0 && this.length > this.maxChars) {
-      const cut = this.length - this.maxChars
-      let remaining = cut
-      while (remaining > 0 && this.chunks.length > 0) {
-        const head = this.chunks[0]
-        /* v8 ignore next -- the loop condition already proved a chunk exists. */
-        if (head === undefined) break
-        if (head.length <= remaining) {
-          remaining -= head.length
-          this.chunks.shift()
-        } else {
-          this.chunks[0] = head.slice(remaining)
-          remaining = 0
-        }
-      }
-      this.base += cut
-      this.length = this.maxChars
-      this.dropped += cut
-    }
-  }
-
-  /**
-   * Read from an absolute offset, clamped to the retained window.
-   * @param from - absolute offset, as returned by a previous read.
-   * @returns the text, whether truncation dropped text this read cannot
-   *   include, and the offset to continue from.
-   */
-  readFrom(from: number): { text: string; lossy: boolean; nextOffset: number } {
-    if (from >= this.end) return { text: '', lossy: false, nextOffset: this.end }
-    const start = Math.max(from, this.base)
-    let skip = start - this.base
-    let text = ''
-    for (const chunk of this.chunks) {
-      if (skip >= chunk.length) {
-        skip -= chunk.length
-        continue
-      }
-      text += skip > 0 ? chunk.slice(skip) : chunk
-      skip = 0
-    }
-    return { text, lossy: start > from, nextOffset: this.end }
-  }
-
-  /** The retained window as a collected stream output. */
-  collected(): CollectedOutput {
-    return { text: this.readFrom(this.base).text, truncated: this.truncated }
+  private executeWsl(spec: ShellExecSpec, mark: WslMark): ShellExecution {
+    if (mark === 'unmappable') throw new WslPathUnmappableError(spec.workdir)
+    const mode = spec.sandboxPolicy?.mode ?? this.sandboxMode
+    if (mode !== 'danger-full-access') throw new WslNeedsFullAccessError()
+    const wsl = this.wsl!
+    const script = composeWslScript(spec.workdir, spec.command, wslEnvironment(spec))
+    return new WslExecution({ distro: wsl.distro, script, spec, maxChars: wsl.maxChars })
   }
 }
 

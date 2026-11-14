@@ -27,6 +27,7 @@ function baseConfig(anchorRoot: string): Config {
     auditLog: false,
     anchorRoot,
     remoteRipgrep: 'rg',
+    wsl: { enabled: false, distro: '' },
   }
 }
 

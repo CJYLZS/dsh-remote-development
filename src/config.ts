@@ -17,6 +17,14 @@ export interface ProxyConfig {
   passphrase: string
 }
 
+/** WSL settings for Windows workspaces. */
+export interface WslConfig {
+  /** Offer the `bash` tool as a WSL shell in local Windows sessions. */
+  enabled: boolean
+  /** Distro to run in; empty picks WSL's default distro. */
+  distro: string
+}
+
 /** Validated plugin configuration (schemastery applied the defaults). */
 export interface ResolvedConfig {
   host: string
@@ -37,6 +45,7 @@ export interface ResolvedConfig {
   auditLog: boolean
   anchorRoot: string
   remoteRipgrep: string
+  wsl: WslConfig
 }
 
 export const Config = z.object({
@@ -83,6 +92,15 @@ export const Config = z.object({
   anchorRoot: z.string().default(''),
   /** ripgrep command name on the remote host for the grep/glob tools. */
   remoteRipgrep: z.string().default('rg'),
+  /**
+   * WSL shell for local Windows workspaces: `bash` runs inside WSL while
+   * `pwsh` keeps running PowerShell. Commands are not sandboxed on the Linux
+   * side, so WSL only runs in a danger-full-access session.
+   */
+  wsl: z.object({
+    enabled: z.boolean().default(true),
+    distro: z.string().default(''),
+  }),
 })
 
 export type Config = ResolvedConfig

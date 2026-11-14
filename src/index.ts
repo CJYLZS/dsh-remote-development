@@ -37,6 +37,8 @@ import { RoutingBashExecutor, RoutingPwshExecutor } from './shell-router.ts'
 import { registerPrompt } from './prompt.ts'
 import { registerToolVisibility } from './tool-visibility.ts'
 import { registerRoutes } from './routes.ts'
+import { createWslRuntime, registerShellToolFact } from './wsl.ts'
+import type { ShellEnvTarget, WslRuntime } from './wsl.ts'
 
 export const name = 'dsh-remote-development'
 
@@ -70,6 +72,32 @@ const SHELL_MAX_SPILL_BYTES = 64 * 1024 * 1024
 const SHELL_GRACE_MS = 3_000
 
 /**
+ * Resolve the WSL runtime for this host and register the dialect fact it
+ * depends on. Both halves are required: without the managed `DSH_SHELL_TOOL`
+ * fact the executor cannot tell a `bash` call from a `pwsh` one, so the mode
+ * stays off rather than sending bash commands to PowerShell.
+ * @param ctx - plugin context.
+ * @param config - plugin configuration.
+ * @returns the runtime, or undefined when WSL is off or unusable here.
+ */
+function resolveWsl(ctx: Context, config: ResolvedConfig): WslRuntime | undefined {
+  const wsl = createWslRuntime(config.wsl.enabled, config.wsl.distro, config.maxOutputChars)
+  if (wsl === undefined) return undefined
+  const shellEnv = ctx.get('shellEnv') as ShellEnvTarget | undefined
+  if (shellEnv === undefined) {
+    ctx.logger.warn(
+      'dsh-remote-development: WSL is installed but ctx.shellEnv is missing, so bash cannot be routed into WSL; WSL mode is off.',
+    )
+    return undefined
+  }
+  registerShellToolFact(shellEnv)
+  ctx.logger.info(
+    `dsh-remote-development: WSL shell enabled (distro: ${wsl.distro}) — bash runs inside WSL, pwsh stays on Windows`,
+  )
+  return wsl
+}
+
+/**
  * Plugin body: construct the world and mount every routing provider.
  * @param ctx - the plugin context; registrations are effects scoped to it.
  * @param config - schemastery-validated plugin config.
@@ -78,9 +106,15 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
   const world = new RemoteWorld(config)
   ctx.effect(() => () => world.dispose(), 'dsh-remote-development.world')
 
+  // WSL: the dialect signal must exist before the executor can route a bash
+  // call into WSL, so an absent shellEnv registry disables the mode instead of
+  // silently sending bash commands to PowerShell.
+  const wsl = resolveWsl(ctx, config)
+
   new RoutingFileSystem(ctx, world, config.commandTimeoutMs, config.maxFileBytes, {
     cwd: process.cwd(),
     diffBasisMaxBytes: LOCAL_FS_DIFF_BASIS_MAX_BYTES,
+    ...(wsl === undefined ? {} : { wsl }),
   })
   new RoutingSubprocessRuntime(ctx, world)
 
@@ -107,16 +141,16 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
   }
   if (process.platform === 'win32') {
     const resolved = SandboxPwshExecutor.Config(shellBudgets)
-    new RoutingPwshExecutor(ctx, resolved as unknown as PwshShellConfig, world)
+    new RoutingPwshExecutor(ctx, resolved as unknown as PwshShellConfig, world, wsl)
   } else {
     const resolved = SandboxBashExecutor.Config(shellBudgets)
     new RoutingBashExecutor(ctx, resolved as unknown as BashShellConfig, world)
   }
 
-  registerPrompt(ctx, world)
-  registerToolVisibility(ctx, world)
+  registerPrompt(ctx, world, wsl)
+  registerToolVisibility(ctx, world, wsl)
 
   ctx.inject(['webServer'], (serviceCtx) => {
-    registerRoutes(serviceCtx, serviceCtx.webServer, world)
+    registerRoutes(serviceCtx, serviceCtx.webServer, world, wsl)
   })
 }
