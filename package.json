@@ -1,6 +1,6 @@
 {
   "name": "dsh-remote-development",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Lightweight remote development for DeepSeek Harness: pick a remote workspace over SSH and let the agent work on it with the SAME local tools — file, shell, and search providers are routed to the remote host by the plugin. No extra model tools, no third-party UI plugin.",
   "license": "MIT",
   "keywords": [

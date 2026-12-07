@@ -1,8 +1,14 @@
 /**
- * The session-scoped system-prompt section. Injected only when the calling
- * session's cwd sits under an anchor, so plain local sessions never see a
- * remote section — the same session-scope rule the harness applies to every
- * model-visible context.
+ * The session-scoped system-prompt contributions. Two model-visible facts live
+ * here, and they have different lifetimes on purpose:
+ *
+ * - The remote-workspace description is a stable section: it states where the
+ *   session's files are and never changes for the workspace's lifetime.
+ * - The WSL shell description is runtime CONTEXT, not a section. A local
+ *   Windows session's `bash` tool only runs inside WSL while the session is in
+ *   `danger-full-access`, so the fact flips with `sandbox/mode`. A cache-safe
+ *   dynamic context keeps the stable system prompt byte-identical while the
+ *   snapshot the model sees on each step follows the current mode.
  *
  * The module also overrides the harness's global `cwd` prompt variable per
  * agent: the global value is the session's local anchor directory — an
@@ -15,27 +21,50 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent'
+import type { SandboxMode } from '@deepseek-ai/dsh-sandbox'
 import { RemoteWorld } from './world.ts'
 import { remoteBasename } from './paths.ts'
 import { toWslPath } from './wsl.ts'
 import type { WslRuntime } from './wsl.ts'
 
+/** Stable section: the remote workspace description, ranked with the other world facts. */
+const REMOTE_SECTION_ORDER = 88
+
 /**
- * Register the prompt section and the per-agent cwd override.
+ * Runtime-context position of the WSL description. The registry's context
+ * scale puts the working directory at 100 and the sandbox policy at 110, the
+ * approval policy at 115, and subagent delegation at 120; 112 sits directly
+ * under the policy the text qualifies, before the sections that follow it.
+ */
+const WSL_CONTEXT_ORDER = 112
+
+/**
+ * Register the prompt contributions and the per-agent cwd override.
  * @param ctx - plugin context.
  * @param world - the remote world coordinator.
  * @param wsl - the WSL runtime, when local Windows sessions get a WSL shell.
+ * @param localPlatform - the host platform; the WSL description is gated on it
+ *   exactly as the executor is. Defaults to this process's platform, so the
+ *   call site never passes it and the gate stays testable off Windows.
  */
-export function registerPrompt(ctx: Context, world: RemoteWorld, wsl?: WslRuntime): void {
+export function registerPrompt(
+  ctx: Context,
+  world: RemoteWorld,
+  wsl?: WslRuntime,
+  localPlatform: NodeJS.Platform = process.platform,
+): void {
   ctx.systemPrompt.section({
     name: 'dsh-remote-development',
-    order: 88,
+    order: REMOTE_SECTION_ORDER,
     text: (promptContext) => {
       const agent = promptContext?.agent
       const cwd = agent?.session?.header?.cwd
       if (!cwd) return ''
       const local = world.classifyHostPath(cwd)
-      if (local.kind !== 'remote') return wslSection(cwd, wsl)
+      // Local sessions (including the WSL ones) carry no remote workspace, so
+      // this section stays silent for them; their shell facts live in the
+      // dynamic context below.
+      if (local.kind !== 'remote') return ''
       const anchor = local.route.anchor
       const machine = world.machineForAnchor(anchor)
       if (!machine) {
@@ -58,6 +87,24 @@ export function registerPrompt(ctx: Context, world: RemoteWorld, wsl?: WslRuntim
         'Shell commands run through bash on the remote host; the pwsh tool does not apply to this workspace.',
         `File paths in tool calls are remote paths under ${local.route.remotePath}; the local workspace directory on this machine is only a handle and does not mirror the remote files.`,
       ].join('\n')
+    },
+  })
+
+  // The WSL description is admitted fresh on every request and ignored while
+  // `includeRuntimeContext` is off, so a mode switch can never leave a stale
+  // "bash runs inside WSL" claim in a confined session's snapshot.
+  ctx.systemPrompt.context({
+    name: 'dsh-remote-development:wsl',
+    order: WSL_CONTEXT_ORDER,
+    text: (promptContext) => {
+      // Cheap gates first: without a WSL runtime (the common deployment) the
+      // provider never even asks the policy service.
+      if (wsl === undefined) return ''
+      const session = promptContext?.agent?.session
+      if (session === undefined) return ''
+      const cwd = session.header?.cwd
+      if (!cwd) return ''
+      return wslContextFor(world, wsl, localPlatform, cwd, ctx.sandboxPolicy.resolve({ session }).mode)
     },
   })
 
@@ -95,16 +142,44 @@ export function registerPrompt(ctx: Context, world: RemoteWorld, wsl?: WslRuntim
 }
 
 /**
- * The section a local Windows session sees when its `bash` tool runs in WSL.
+ * The WSL runtime-context text for one session, decided from exactly the facts
+ * that gate WSL execution: without a runtime, a Windows host, a workspace path
+ * WSL can address, and a `danger-full-access` mode, `bash` cannot run in WSL
+ * and the description would advertise a tool the model does not have.
+ *
+ * Kept pure and platform-parameterized so the gate is testable on any host,
+ * including the POSIX CI the plugin is also developed on.
+ * @param world - the remote world coordinator (path classification).
+ * @param wsl - the resolved WSL runtime, when any.
+ * @param localPlatform - the host platform.
+ * @param cwd - the session's durable working directory.
+ * @param sandboxMode - the session's effective sandbox mode.
+ * @returns the context text, empty when the session has no usable WSL shell.
+ */
+export function wslContextFor(
+  world: Pick<RemoteWorld, 'classifyHostPath'>,
+  wsl: WslRuntime | undefined,
+  localPlatform: NodeJS.Platform,
+  cwd: string | undefined,
+  sandboxMode: SandboxMode | undefined,
+): string {
+  if (wsl === undefined || localPlatform !== 'win32') return ''
+  if (!cwd) return ''
+  if (world.classifyHostPath(cwd).kind === 'remote') return ''
+  if (sandboxMode !== 'danger-full-access') return ''
+  return wslSection(cwd, wsl)
+}
+
+/**
+ * The paragraph a local Windows session sees when its `bash` tool runs in WSL.
  * It states the dialect split, the two spellings of the same workspace, and
  * the two habits the old PowerShell route forced on the model (wrapping in
  * `wsl.exe`, writing scripts to recover output) that no longer apply.
  * @param cwd - the session's Windows workspace directory.
  * @param wsl - the WSL runtime, when one was resolved.
- * @returns the section text, empty when WSL does not apply.
+ * @returns the text, empty when the workspace has no WSL path.
  */
-function wslSection(cwd: string, wsl: WslRuntime | undefined): string {
-  if (wsl === undefined || process.platform !== 'win32') return ''
+function wslSection(cwd: string, wsl: WslRuntime): string {
   const linux = toWslPath(cwd)
   if (linux === null) return ''
   return [

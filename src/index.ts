@@ -13,9 +13,12 @@
  *     on the remote host's POSIX shell over SSH; local workdirs stay with the
  *     host platform's own sandboxed executor (bash on POSIX, pwsh on win32).
  *   • per-agent shell-tool visibility — a remote session sees the bash tool,
- *     a local session sees its platform's native tool, via scoped tool
- *     restrictions.
- *   • a session-scoped system-prompt section naming the remote root.
+ *     a local session sees its platform's native tools, and a Windows session
+ *     whose bash tool runs inside WSL sees it only while the session is in
+ *     `danger-full-access` (the mode WSL requires), following later
+ *     `sandbox/mode` switches.
+ *   • a session-scoped system-prompt section naming the remote root, plus a
+ *     cache-safe runtime context describing the WSL shell when it is usable.
  *   • JSON routes for the Web client (machine registry + workspace picker).
  *
  * No model tools are added: the agent uses the SAME tools as a local
