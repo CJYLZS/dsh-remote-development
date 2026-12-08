@@ -279,8 +279,10 @@ export function streamRemoteText(sftp: SFTPWrapper, p: string, signal: AbortSign
       throw new FsError(`"${p}" is ${stats.size} bytes, above the ${maxBytes}-byte read cap`, 'FS_TOO_LARGE')
     }
     const stream = sftp.createReadStream(p)
+    // A streaming decoder holds a multibyte sequence that a chunk boundary
+    // split; decoding each chunk on its own would drop or corrupt the bytes
+    // around the split. The final decode flushes whatever is still held.
     const decoder = new TextDecoder('utf-8', { fatal: false })
-    let pending = new Uint8Array(0)
     let sawBinary = false
     try {
       for await (const chunk of stream as AsyncIterable<Buffer>) {
@@ -290,32 +292,17 @@ export function streamRemoteText(sftp: SFTPWrapper, p: string, signal: AbortSign
           sawBinary = true
           break
         }
-        const merged = mergeBytes(pending, bytes)
-        // Keep the trailing bytes that may continue a multibyte sequence.
-        const safe = merged.length >= 4 ? merged.length - 3 : 0
-        pending = merged.slice(safe)
-        const text = decoder.decode(merged.slice(0, safe))
+        const text = decoder.decode(bytes, { stream: true })
         if (text) yield text
       }
     } finally {
       stream.destroy()
     }
     if (sawBinary) throw new FsError(`cannot read "${p}": binary file`, 'FS_NOT_TEXT')
-    try {
-      const tail = decoder.decode()
-      if (tail) yield tail
-    } catch {
-      throw new FsError(`cannot read "${p}": not valid UTF-8 text`, 'FS_NOT_TEXT')
-    }
+    const tail = decoder.decode()
+    if (tail) yield tail
   }
   return generate()
-}
-
-function mergeBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
-  const out = new Uint8Array(a.length + b.length)
-  out.set(a, 0)
-  out.set(b, a.length)
-  return out
 }
 
 /**

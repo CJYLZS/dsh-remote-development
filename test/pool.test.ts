@@ -1,7 +1,10 @@
 import { test } from 'node:test'
 import { strict as assert } from 'node:assert'
-import { samePoolTarget, SshPool } from '../src/pool.ts'
+import { FsError } from '@deepseek-ai/dsh-fs'
+import type { Stats, SFTPWrapper } from 'ssh2'
+import { isDeadChannelError, samePoolTarget, SshPool } from '../src/pool.ts'
 import type { ClientChannel, PoolTarget, SshClientLike } from '../src/pool.ts'
+import { statPath } from '../src/remote-io.ts'
 
 /** Fake channel emitting one data chunk and an immediate close. */
 function fakeStream(): ClientChannel {
@@ -101,6 +104,78 @@ const TARGET = {
   useAgent: false, keyboardInteractive: false, hostKeyMode: 'accept-new',
 }
 const TUNABLES = { connectTimeoutMs: 1000, commandTimeoutMs: 1000, maxOutputChars: 100, maxFileBytes: 100 }
+
+/** Poll-free wait for the age-cap tests (the timers are real). */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** A stats-shaped value carrying the accessors the io layer calls. */
+function fakeStats(size: number): Stats {
+  return {
+    mtime: 1,
+    size,
+    isDirectory: () => false,
+    isFile: () => true,
+    isSymbolicLink: () => false,
+  } as unknown as Stats
+}
+
+/**
+ * A fake SFTP session whose `stat` answers with `failure` when one is given,
+ * otherwise with a 5-byte regular file. Session death clears itself like the
+ * real wrapper does on a channel close.
+ */
+function fakeSftpSession(failure: Error | null): SFTPWrapper {
+  const listeners = new Map<string, () => void>()
+  return {
+    on(event: string, fn: () => void): void { listeners.set(event, fn) },
+    end(): void { listeners.get('close')?.() },
+    stat(_p: string, cb: (err: Error | null, stats?: Stats) => void): void {
+      queueMicrotask(() => failure ? cb(failure) : cb(null, fakeStats(5)))
+    },
+  } as unknown as SFTPWrapper
+}
+
+/**
+ * A client factory whose SFTP subsystem hands out the session `sessionFor`
+ * builds for the n-th open (1-based), so a test can model a cached session the
+ * host already reset and the session the reopen then gets.
+ */
+function sftpClientFactory(sessionFor: (attempt: number) => SFTPWrapper): {
+  factory: () => SshClientLike
+  opens: () => number
+  sftpOpens: () => number
+} {
+  let opens = 0
+  let sftpOpens = 0
+  const factory = (): SshClientLike => {
+    opens += 1
+    const handlers = new Map<string, (v?: unknown) => void>()
+    return {
+      on(event: string, fn: (v?: unknown) => void): unknown { handlers.set(event, fn); return undefined },
+      connect(): void { queueMicrotask(() => handlers.get('ready')?.()) },
+      exec(_c: string, _o: unknown, cb: (err: Error | undefined, stream: ClientChannel) => void): void {
+        const stream = fakeStream()
+        queueMicrotask(() => {
+          cb(undefined, stream)
+          queueMicrotask(() => {
+            stream.emit('data', Buffer.from('Linux\n'))
+            stream.emit('close', 0, undefined)
+          })
+        })
+      },
+      sftp(cb: (err: Error | undefined, sftp: SFTPWrapper) => void): void {
+        sftpOpens += 1
+        const session = sessionFor(sftpOpens)
+        queueMicrotask(() => cb(undefined, session))
+      },
+      forwardOut(): void {},
+      end(): void { /* the faked socket just goes away */ },
+    } as unknown as SshClientLike
+  }
+  return { factory, opens: () => opens, sftpOpens: () => sftpOpens }
+}
 
 test('a live connection that dies is dropped, so the next exec reconnects', async () => {
   const fake = fakeClientFactory()
@@ -202,4 +277,166 @@ test('samePoolTarget compares every field that decides authentication', () => {
   assert.equal(samePoolTarget(proxied, { ...proxied, proxy: { ...proxied.proxy!, password: 'x' } }), false)
   assert.equal(samePoolTarget(proxied, base), false, 'dropping the bastion is a change')
   assert.equal(samePoolTarget(base, { ...base, proxy: { host: '', port: 22, username: '', password: '', privateKeyPath: '', passphrase: '' } }), true)
+})
+
+test('isDeadChannelError recognizes the messages a hard-reset host leaves behind', () => {
+  for (const message of ['No response from server', 'Broken pipe', 'read ECONNRESET', 'write EPIPE', 'Keepalive timeout']) {
+    assert.equal(isDeadChannelError(new Error(message)), true, message)
+  }
+  assert.equal(isDeadChannelError('write EPIPE'), true, 'a bare string is inspected too')
+  // mapSftpError wraps the wire error in an FsError whose cause carries the text.
+  assert.equal(
+    isDeadChannelError(new FsError('stat failed: socket hang up', 'FS_IO_ERROR', { cause: new Error('No response from server') })),
+    true,
+    'the cause is inspected when the wrapper message says nothing',
+  )
+  assert.equal(isDeadChannelError(new Error('FS_NOT_FOUND: no such file')), false)
+  assert.equal(isDeadChannelError(new FsError('EACCES', 'FS_PERMISSION_DENIED')), false)
+  assert.equal(isDeadChannelError(undefined), false)
+  assert.equal(isDeadChannelError({ code: 'ENOENT' }), false)
+})
+
+test('exec invalidates and retries once on each dead-channel message', async () => {
+  for (const message of ['No response from server', 'Broken pipe', 'read ECONNRESET', 'write EPIPE', 'Keepalive timeout']) {
+    const fake = fakeClientFactory()
+    let calls = 0
+    const factory = (): SshClientLike => {
+      const client = fake.factory()
+      const exec = client.exec.bind(client)
+      client.exec = ((c: string, o: Record<string, unknown>, cb: (err: Error | undefined, stream: ClientChannel) => void): void => {
+        calls += 1
+        // Call 1 is platform detection; the first real command hits the corpse.
+        if (calls === 2) {
+          cb(new Error(message), undefined as never)
+          return
+        }
+        exec(c, o, cb)
+      }) as SshClientLike['exec']
+      return client
+    }
+    const pool = new SshPool(TARGET, TUNABLES, { read: () => ({}), write: () => {} }, factory)
+
+    const result = await pool.exec('echo after death')
+    assert.equal(result.code, 0, message)
+    assert.equal(fake.opens(), 2, `${message}: the retry ran on a fresh connection`)
+  }
+})
+
+test('sftp() reopens once when the subsystem request itself dies', async () => {
+  let opens = 0
+  const factory = (): SshClientLike => {
+    opens += 1
+    const attempt = opens
+    const handlers = new Map<string, (v?: unknown) => void>()
+    return {
+      on(event: string, fn: (v?: unknown) => void): unknown { handlers.set(event, fn); return undefined },
+      connect(): void { queueMicrotask(() => handlers.get('ready')?.()) },
+      exec(): void {},
+      sftp(cb: (err: Error | undefined, sftp: SFTPWrapper) => void): void {
+        // The cached client's subsystem channel is dead: the host reset the
+        // session without a close notice, so the request names the corpse.
+        if (attempt === 1) {
+          cb(new Error('No response from server'), undefined as never)
+          return
+        }
+        queueMicrotask(() => cb(undefined, fakeSftpSession(null)))
+      },
+      forwardOut(): void {},
+      end(): void {},
+    } as unknown as SshClientLike
+  }
+  const pool = new SshPool(TARGET, TUNABLES, { read: () => ({}), write: () => {} }, factory)
+
+  const sftp = await pool.sftp()
+  assert.ok(sftp)
+  assert.equal(opens, 2, 'the dead client was replaced before the session opened')
+})
+
+test('withSftp retires a dead cached session and retries the operation once', async () => {
+  const fake = sftpClientFactory((attempt) => fakeSftpSession(attempt === 1 ? new Error('No response from server') : null))
+  const pool = new SshPool(TARGET, TUNABLES, { read: () => ({}), write: () => {} }, fake.factory)
+
+  const stats = await pool.withSftp((sftp) => statPath(sftp, '/srv/a.txt', undefined, 1000))
+  assert.equal(stats?.type, 'file')
+  assert.equal(stats?.size, 5)
+  assert.equal(fake.opens(), 2, 'the connection that hosted the corpse was dropped')
+  assert.equal(fake.sftpOpens(), 2, 'the retry opened a fresh session')
+})
+
+test('withSftp does not retry an ordinary SFTP refusal, nor an aborted call', async () => {
+  const denied = sftpClientFactory(() => fakeSftpSession(Object.assign(new Error('permission denied'), { code: 3 })))
+  const deniedPool = new SshPool(TARGET, TUNABLES, { read: () => ({}), write: () => {} }, denied.factory)
+  await assert.rejects(
+    () => deniedPool.withSftp((sftp) => statPath(sftp, '/srv/a.txt', undefined, 1000)),
+    (err: FsError) => err.code === 'FS_PERMISSION_DENIED',
+  )
+  assert.equal(denied.sftpOpens(), 1, 'a refusal is not a dead channel')
+
+  const dead = sftpClientFactory(() => fakeSftpSession(new Error('No response from server')))
+  const deadPool = new SshPool(TARGET, TUNABLES, { read: () => ({}), write: () => {} }, dead.factory)
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(
+    () => deadPool.withSftp((sftp) => statPath(sftp, '/srv/a.txt', controller.signal, 1000), controller.signal),
+    (err: FsError) => err.code === 'FS_ABORTED',
+  )
+  assert.equal(dead.sftpOpens(), 1, 'an aborted operation is never retried')
+})
+
+test('maxConnectionAgeMs retires a pooled connection before the host resets it', async () => {
+  const fake = fakeClientFactory()
+  const pool = new SshPool(TARGET, { ...TUNABLES, maxConnectionAgeMs: 25 }, { read: () => ({}), write: () => {} }, fake.factory)
+
+  await pool.exec('echo one')
+  assert.equal(fake.opens(), 1)
+  await sleep(80)
+  await pool.exec('echo two')
+  assert.equal(fake.opens(), 2, 'the over-age connection is replaced, not reused')
+  pool.close()
+})
+
+test('maxConnectionAgeMs 0 keeps a connection alive indefinitely', async () => {
+  const fake = fakeClientFactory()
+  const pool = new SshPool(TARGET, { ...TUNABLES, maxConnectionAgeMs: 0 }, { read: () => ({}), write: () => {} }, fake.factory)
+
+  await pool.exec('echo one')
+  await sleep(80)
+  await pool.exec('echo two')
+  assert.equal(fake.opens(), 1, '0 disables the cap')
+  pool.close()
+})
+
+test('an age timer is cleared when the cap is retuned to 0, and by close()', async () => {
+  const fake = fakeClientFactory()
+  const pool = new SshPool(TARGET, { ...TUNABLES, maxConnectionAgeMs: 25 }, { read: () => ({}), write: () => {} }, fake.factory)
+
+  await pool.exec('echo one')
+  pool.retune({ ...TUNABLES, maxConnectionAgeMs: 0 })
+  await sleep(80)
+  await pool.exec('echo two')
+  assert.equal(fake.opens(), 1, 'the cleared timer did not drop the live connection')
+
+  pool.close()
+  await sleep(80)
+  await pool.exec('echo three')
+  assert.equal(fake.opens(), 2, 'close() freed the connection and left no timer behind')
+  pool.close()
+})
+
+test("a retired connection's age timer cannot invalidate its successor", async () => {
+  const fake = fakeClientFactory()
+  const pool = new SshPool(TARGET, { ...TUNABLES, maxConnectionAgeMs: 25 }, { read: () => ({}), write: () => {} }, fake.factory)
+
+  await pool.exec('echo one')
+  pool.invalidate()
+  // The successor's cap is far out, so only the retired client's timer could
+  // fire while it is the pooled connection.
+  pool.retune({ ...TUNABLES, maxConnectionAgeMs: 60_000 })
+  await pool.exec('echo two')
+  assert.equal(fake.opens(), 2)
+
+  await sleep(80)
+  await pool.exec('echo three')
+  assert.equal(fake.opens(), 2, 'the successor survived the retired connection\'s deadline')
+  pool.close()
 })

@@ -24,6 +24,7 @@ import { RemoteWorld } from './world.ts'
 import type { MachineRef } from './world.ts'
 import { unconfiguredMachineMessage } from './world.ts'
 import { listRemoteDir, lstatPath, readRemoteBytes, readRemoteByteWindow, readRemoteText, statPath, streamRemoteText, editRemoteText, writeRemoteText } from './remote-io.ts'
+import { isDeadChannelError } from './pool.ts'
 import { relUnder } from './paths.ts'
 import { toWindowsPath } from './wsl.ts'
 import type { WslRuntime } from './wsl.ts'
@@ -148,8 +149,18 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     )
   }
 
-  private async sftpFor(machine: MachineRef): Promise<SFTPWrapper> {
-    return this.world.poolFor(machine).sftp()
+  /**
+   * Run one SFTP operation for a machine through its pool. The pool heals a
+   * dead channel by retiring the connection and retrying the operation once on
+   * a fresh session, so a cached session a host reset mid-flight does not
+   * leave every later call failing until the host restarts.
+   * @param machine - the machine the target belongs to.
+   * @param signal - per-call abort signal (an aborted call is never retried).
+   * @param op - the operation, handed the live session.
+   * @returns the operation's value.
+   */
+  private withSftp<T>(machine: MachineRef, signal: AbortSignal | undefined, op: (sftp: SFTPWrapper) => Promise<T>): Promise<T> {
+    return this.world.poolFor(machine).withSftp(op, signal)
   }
 
   override async resolve(p: string, opts?: { cwd?: string; signal?: AbortSignal }): Promise<FsTarget> {
@@ -188,14 +199,14 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     if (remote === null) return super.stat(target, signal)
     const machine = this.world.machineById(remote.machineId)
     if (!machine) throw RoutingFileSystem.unconfiguredTarget(target.displayPath, remote.machineId)
-    return statPath(await this.sftpFor(machine), remote.remotePath, signal, this.opTimeoutMs)
+    return this.withSftp(machine, signal, (sftp) => statPath(sftp, remote.remotePath, signal, this.opTimeoutMs))
   }
 
   override async lstat(p: string, opts?: { cwd?: string }, signal?: AbortSignal): Promise<FsPathInfo | undefined> {
     const aliased = this.aliasWslPath(p)
     const route = this.routeOf(aliased, opts?.cwd)
     if (!route) return super.lstat(aliased, opts, signal)
-    return lstatPath(await this.sftpFor(route.machine), route.remotePath, signal, this.opTimeoutMs)
+    return this.withSftp(route.machine, signal, (sftp) => lstatPath(sftp, route.remotePath, signal, this.opTimeoutMs))
   }
 
   override async readText(target: FsTarget, signal?: AbortSignal): Promise<string> {
@@ -203,7 +214,7 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     if (remote === null) return super.readText(target, signal)
     const machine = this.world.machineById(remote.machineId)
     if (!machine) throw RoutingFileSystem.unconfiguredTarget(target.displayPath, remote.machineId)
-    return readRemoteText(await this.sftpFor(machine), remote.remotePath, signal, this.opTimeoutMs, this.maxFileBytes)
+    return this.withSftp(machine, signal, (sftp) => readRemoteText(sftp, remote.remotePath, signal, this.opTimeoutMs, this.maxFileBytes))
   }
 
   override async streamText(target: FsTarget, signal?: AbortSignal): Promise<AsyncIterable<string>> {
@@ -211,7 +222,7 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     if (remote === null) return super.streamText(target, signal)
     const machine = this.world.machineById(remote.machineId)
     if (!machine) throw RoutingFileSystem.unconfiguredTarget(target.displayPath, remote.machineId)
-    return streamRemoteText(await this.sftpFor(machine), remote.remotePath, signal, this.opTimeoutMs, this.maxFileBytes)
+    return this.streamRemoteHealing(machine, remote.remotePath, signal)
   }
 
   override async readBytes(target: FsTarget, signal: AbortSignal | undefined, maxBytes: number): Promise<Uint8Array> {
@@ -219,7 +230,7 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     if (remote === null) return super.readBytes(target, signal, maxBytes)
     const machine = this.world.machineById(remote.machineId)
     if (!machine) throw RoutingFileSystem.unconfiguredTarget(target.displayPath, remote.machineId)
-    return readRemoteBytes(await this.sftpFor(machine), remote.remotePath, signal, this.opTimeoutMs, maxBytes)
+    return this.withSftp(machine, signal, (sftp) => readRemoteBytes(sftp, remote.remotePath, signal, this.opTimeoutMs, maxBytes))
   }
 
   override async readByteRange(target: FsTarget, range: { offset: number; length: number }, signal?: AbortSignal): Promise<Uint8Array> {
@@ -227,7 +238,7 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     if (remote === null) return super.readByteRange(target, range, signal)
     const machine = this.world.machineById(remote.machineId)
     if (!machine) throw RoutingFileSystem.unconfiguredTarget(target.displayPath, remote.machineId)
-    return readRemoteByteWindow(await this.sftpFor(machine), remote.remotePath, range, signal, this.opTimeoutMs)
+    return this.withSftp(machine, signal, (sftp) => readRemoteByteWindow(sftp, remote.remotePath, range, signal, this.opTimeoutMs))
   }
 
   override async listDir(target: FsTarget, signal?: AbortSignal): Promise<FsDirEntry[]> {
@@ -235,8 +246,7 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     if (remote === null) return super.listDir(target, signal)
     const machine = this.world.machineById(remote.machineId)
     if (!machine) throw RoutingFileSystem.unconfiguredTarget(target.displayPath, remote.machineId)
-    const sftp = await this.sftpFor(machine)
-    const entries = await listRemoteDir(sftp, remote.remotePath, signal, this.opTimeoutMs)
+    const entries = await this.withSftp(machine, signal, (sftp) => listRemoteDir(sftp, remote.remotePath, signal, this.opTimeoutMs))
     return entries.map((e) => {
       const child = remote.remotePath.endsWith('/') ? remote.remotePath + e.name : remote.remotePath + '/' + e.name
       return {
@@ -247,6 +257,41 @@ export class RoutingFileSystem extends SandboxedFileSystem {
         ...e.size !== undefined ? { size: e.size } : {},
       }
     })
+  }
+
+  /**
+   * Stream a remote text file, healing a dead channel the same way the
+   * one-shot operations do. Only a failure before the first chunk is retried:
+   * restarting a stream that already delivered text would duplicate it, so a
+   * later failure surfaces unchanged (the same error the whole-file read would
+   * have thrown, and the consumer has the prefix it already received).
+   * @param machine - the machine holding the file.
+   * @param remotePath - the remote path.
+   * @param signal - per-call abort signal.
+   * @returns the decoded chunk iterable.
+   */
+  private streamRemoteHealing(machine: MachineRef, remotePath: string, signal: AbortSignal | undefined): AsyncIterable<string> {
+    const pool = this.world.poolFor(machine)
+    const opTimeoutMs = this.opTimeoutMs
+    const maxFileBytes = this.maxFileBytes
+    return (async function* generate(): AsyncGenerator<string> {
+      let retried = false
+      let delivered = false
+      for (;;) {
+        const sftp = await pool.sftp()
+        try {
+          for await (const chunk of streamRemoteText(sftp, remotePath, signal, opTimeoutMs, maxFileBytes)) {
+            delivered = true
+            yield chunk
+          }
+          return
+        } catch (err) {
+          if (retried || delivered || signal?.aborted === true || !isDeadChannelError(err)) throw err
+          retried = true
+          pool.invalidate()
+        }
+      }
+    })()
   }
 
   override async writeText(
@@ -261,8 +306,8 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     const machine = this.world.machineById(remote.machineId)
     if (!machine) throw RoutingFileSystem.unconfiguredTarget(target.displayPath, remote.machineId)
     this.checkRemoteMutation(remote.remotePath, target.displayPath, sandboxPolicy)
-    return this.lockRemote(target.targetKey as unknown as string, async () =>
-      writeRemoteText(await this.sftpFor(machine), remote.remotePath, content, expected, signal, this.opTimeoutMs))
+    return this.lockRemote(target.targetKey as unknown as string, () =>
+      this.withSftp(machine, signal, (sftp) => writeRemoteText(sftp, remote.remotePath, content, expected, signal, this.opTimeoutMs)))
   }
 
   override async editText(
@@ -277,8 +322,8 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     const machine = this.world.machineById(remote.machineId)
     if (!machine) throw RoutingFileSystem.unconfiguredTarget(target.displayPath, remote.machineId)
     this.checkRemoteMutation(remote.remotePath, target.displayPath, sandboxPolicy)
-    return this.lockRemote(target.targetKey as unknown as string, async () =>
-      editRemoteText(await this.sftpFor(machine), remote.remotePath, edit, expected, signal, this.opTimeoutMs))
+    return this.lockRemote(target.targetKey as unknown as string, () =>
+      this.withSftp(machine, signal, (sftp) => editRemoteText(sftp, remote.remotePath, edit, expected, signal, this.opTimeoutMs)))
   }
 
   /**

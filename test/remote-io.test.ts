@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import { strict as assert } from 'node:assert'
 import { Readable } from 'node:stream'
 import { FsError, FsVersion } from '@deepseek-ai/dsh-fs'
-import { readRemoteByteWindow, listRemoteDir, writeRemoteText, editRemoteText, versionOf } from '../src/remote-io.ts'
+import { readRemoteByteWindow, listRemoteDir, writeRemoteText, editRemoteText, versionOf, streamRemoteText } from '../src/remote-io.ts'
 import type { FileEntryWithStats, Stats, SFTPWrapper } from 'ssh2'
 
 /** In-memory SFTP fake covering the surface remote-io drives. */
@@ -266,5 +266,38 @@ test('listRemoteDir maps a missing directory to FS_NOT_FOUND', async () => {
   await assert.rejects(
     () => listRemoteDir(asSftp(sftp), '/gone', NO_SIGNAL, TIMEOUT),
     (err: FsError) => err.code === 'FS_NOT_FOUND',
+  )
+})
+
+/** Collect one streamed read into a single string. */
+async function collect(items: AsyncIterable<string>): Promise<string> {
+  let text = ''
+  for await (const chunk of items) text += chunk
+  return text
+}
+
+test('streamRemoteText keeps every byte, including a multibyte char split across chunks', async () => {
+  const sftp = new FakeSftp()
+  // FakeSftp splits the stream in half, so the arrow lands across the boundary.
+  const content = 'héllo → wörld, done'
+  sftp.files.set('/a.txt', Buffer.from(content, 'utf8'))
+  assert.equal(await collect(streamRemoteText(asSftp(sftp), '/a.txt', NO_SIGNAL, TIMEOUT, 0)), content)
+
+  // A short file is one chunk shorter than the old three-byte holdback.
+  sftp.files.set('/b.txt', Buffer.from('ab', 'utf8'))
+  assert.equal(await collect(streamRemoteText(asSftp(sftp), '/b.txt', NO_SIGNAL, TIMEOUT, 0)), 'ab')
+})
+
+test('streamRemoteText refuses a binary stream and an over-cap file', async () => {
+  const sftp = new FakeSftp()
+  sftp.files.set('/bin', Buffer.from('text\0more', 'utf8'))
+  await assert.rejects(
+    () => collect(streamRemoteText(asSftp(sftp), '/bin', NO_SIGNAL, TIMEOUT, 0)),
+    (err: FsError) => err.code === 'FS_NOT_TEXT',
+  )
+  sftp.files.set('/big', Buffer.from('abcdef', 'utf8'))
+  await assert.rejects(
+    () => collect(streamRemoteText(asSftp(sftp), '/big', NO_SIGNAL, TIMEOUT, 3)),
+    (err: FsError) => err.code === 'FS_TOO_LARGE',
   )
 })

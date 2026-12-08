@@ -38,6 +38,7 @@ export interface ResolvedConfig {
   connectTimeoutMs: number
   maxOutputChars: number
   maxFileBytes: number
+  maxConnectionAgeMs: number
   hostKeyMode: string
   useAgent: boolean
   keyboardInteractive: boolean
@@ -71,6 +72,13 @@ export const Config = z.object({
   maxOutputChars: z.number().step(1).min(1024).default(200000),
   /** Skip remote file reads larger than this many bytes (0 = no cap). */
   maxFileBytes: z.number().step(1).min(0).default(52428800),
+  /**
+   * Retire a pooled SSH connection after this many milliseconds (0 = never).
+   * Some hosts hard-reset every session after ~60-70 s regardless of keepalive
+   * or traffic; a shorter cap retires the connection between calls instead of
+   * letting the reset kill one mid-call.
+   */
+  maxConnectionAgeMs: z.number().step(1).min(0).default(0),
   /** Host-key policy: `accept-new` (default) | `verify` | `off`. */
   hostKeyMode: z.string().default('accept-new'),
   /** Use the OpenSSH agent (SSH_AUTH_SOCK) when no password/key is configured. */

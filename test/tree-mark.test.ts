@@ -22,6 +22,7 @@ function baseConfig(anchorRoot: string): Config {
     connectTimeoutMs: 15000,
     maxOutputChars: 200000,
     maxFileBytes: 52428800,
+    maxConnectionAgeMs: 0,
     hostKeyMode: 'accept-new',
     useAgent: false,
     keyboardInteractive: false,

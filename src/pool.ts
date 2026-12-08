@@ -2,7 +2,8 @@
  * Per-machine SSH connection pool (one persistent client per remote identity)
  * with TOFU host-key verification, password/key/agent/keyboard-interactive
  * auth, optional proxy jump, exec with bounded output + timeout + one stale-
- * connection retry, and a timeout-guarded SFTP surface.
+ * connection retry, an optional connection-age cap, and a timeout-guarded,
+ * self-healing SFTP surface.
  *
  * The pool is testable without a network: the `clientFactory` option injects
  * fake ssh2 clients. Windows remote machines are detected and refused with a
@@ -29,6 +30,8 @@ export interface PoolTunables {
   commandTimeoutMs: number
   maxOutputChars: number
   maxFileBytes: number
+  /** Retire a pooled connection after this many ms (0/omitted = never). */
+  maxConnectionAgeMs?: number
 }
 
 /** Everything needed to open one SSH connection. */
@@ -130,10 +133,42 @@ export interface HostKeyStore {
  * Messages that mean the pooled connection is gone, so the call may be retried
  * once on a fresh one. "Not connected" is ssh2's own throw when `exec` runs on
  * a client whose socket is no longer writable — the shape a corpse takes when
- * a death notice was missed, and not a channel-specific failure.
+ * a death notice was missed, and not a channel-specific failure. The tail of
+ * the list is what a host that hard-resets every session (~60-70 s on shared
+ * hosting) leaves behind: the socket dies without a clean close notice, so the
+ * cached client keeps looking alive while its channel answers nothing.
  */
 const CHANNEL_DEAD_PATTERN =
-  /channel open failure|open failed|unexpected .*session termination|session termination|disconnect|not connected/i
+  /channel open failure|open failed|unexpected .*session termination|session termination|disconnect|not connected|no response from server|broken pipe|econnreset|epipe|keepalive timeout/i
+
+/** How many `cause` links {@link isDeadChannelError} follows before giving up. */
+const MAX_CAUSE_DEPTH = 4
+
+/**
+ * True when an error means the pooled SSH connection (or its SFTP channel) is
+ * dead, so retiring it and retrying once may succeed.
+ *
+ * The `cause` walk matters because the io layer's `mapSftpError` wraps a raw
+ * SFTP error in an `FsError` whose own message names the operation
+ * ("stat failed: …") and whose `cause` carries the wire text; ssh2 sometimes
+ * nests one level deeper.
+ * @param err - the thrown value, of any shape.
+ * @returns true when the message or a nested cause names a dead connection.
+ */
+export function isDeadChannelError(err: unknown): boolean {
+  let current: unknown = err
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth += 1) {
+    if (current === null || current === undefined) return false
+    const message = typeof current === 'string'
+      ? current
+      : typeof (current as { message?: unknown }).message === 'string'
+        ? (current as { message: string }).message
+        : String(current)
+    if (CHANNEL_DEAD_PATTERN.test(message)) return true
+    current = (current as { cause?: unknown }).cause
+  }
+  return false
+}
 
 /**
  * One persistent SSH connection to a single remote identity. Concurrent calls
@@ -153,6 +188,10 @@ export class SshPool {
   private epoch = 0
   private platform: RemotePlatform = 'unknown'
   private detecting: Promise<void> | null = null
+  /** Armed while the age cap will retire the current client (see {@link armAgeCap}). */
+  private ageTimer: NodeJS.Timeout | null = null
+  /** When the current client became ready; the age cap counts from here. */
+  private connectedAt: number | null = null
 
   /**
    * @param target - connection identity and credentials.
@@ -185,6 +224,9 @@ export class SshPool {
   /** Replace connection tunables (a settings change reaches live pools). */
   retune(tunables: PoolTunables): void {
     this.tunablesSnapshot = { ...tunables }
+    // A changed cap must reach the connection that is already pooled, or
+    // lowering it (or disabling it) would wait for the next reconnect.
+    if (this.client) this.armAgeCap(this.client)
   }
 
   /**
@@ -192,6 +234,8 @@ export class SshPool {
    * a channel error shows the pooled connection died server-side.
    */
   invalidate(): void {
+    this.clearAgeCap()
+    this.connectedAt = null
     this.epoch++
     const client = this.client
     this.client = null
@@ -215,6 +259,37 @@ export class SshPool {
   /** Close the connection and orphan every in-flight connect. */
   close(): void {
     this.invalidate()
+  }
+
+  /**
+   * Arm the timer that proactively retires one ready client once it reaches
+   * `maxConnectionAgeMs`. Some hosts (shared hosting is the field report) reset
+   * every SSH session after ~60-70 s no matter what keepalive or traffic says,
+   * so the connection dies mid-call and the call fails; retiring it slightly
+   * before that turns the surprise into an ordinary reconnect between calls.
+   * The timer is unref'd: a pending retirement must never keep the host alive.
+   * @param client - the client that is now (or still) the pooled connection.
+   */
+  private armAgeCap(client: SshClientLike): void {
+    this.clearAgeCap()
+    const maxAgeMs = this.tunablesSnapshot.maxConnectionAgeMs ?? 0
+    if (maxAgeMs <= 0) return
+    const elapsed = this.connectedAt === null ? 0 : Date.now() - this.connectedAt
+    const timer = setTimeout(() => {
+      this.ageTimer = null
+      // Only the connection the cap was armed for may be retired: by the time
+      // it fires, invalidation or a fresh connect may already have replaced it.
+      if (this.client === client) this.invalidate()
+    }, Math.max(0, maxAgeMs - elapsed))
+    timer.unref?.()
+    this.ageTimer = timer
+  }
+
+  /** Disarm the age timer (never touches the connection itself). */
+  private clearAgeCap(): void {
+    if (this.ageTimer === null) return
+    clearTimeout(this.ageTimer)
+    this.ageTimer = null
   }
 
   /** Connect (or return the live client). */
@@ -292,6 +367,8 @@ export class SshPool {
           return
         }
         this.client = client
+        this.connectedAt = Date.now()
+        this.armAgeCap(client)
         resolve(client)
       })
       client.on('error', (err) => rejectOnce(err))
@@ -429,7 +506,7 @@ export class SshPool {
     try {
       return await attempt()
     } catch (err) {
-      if (retried || !CHANNEL_DEAD_PATTERN.test(String((err as Error).message))) throw err
+      if (retried || !isDeadChannelError(err)) throw err
       retried = true
       this.invalidate()
       return attempt()
@@ -523,8 +600,23 @@ export class SshPool {
    * concurrent file operations; opening a channel per call would leak sessions
    * until the server's MaxSessions cap answers every open with a channel
    * failure. The cache drops on session death, so the next call reopens.
+   *
+   * A host that hard-resets sessions leaves the cached client object looking
+   * alive while its subsystem request dies, so one dead-channel failure skips
+   * the corpse and reopens on a fresh connection.
    */
   async sftp(): Promise<SFTPWrapper> {
+    try {
+      return await this.openSftp()
+    } catch (err) {
+      if (!isDeadChannelError(err)) throw err
+      this.invalidate()
+      return this.openSftp()
+    }
+  }
+
+  /** Open (or reuse) the shared SFTP session on the current connection. */
+  private async openSftp(): Promise<SFTPWrapper> {
     if (this.sftpSession) return this.sftpSession
     const client = await this.connectWithRetry()
     return new Promise<SFTPWrapper>((resolve, reject) => {
@@ -546,11 +638,36 @@ export class SshPool {
     })
   }
 
+  /**
+   * Run one SFTP operation against a live session, healing a dead channel.
+   * The pooled client can die server-side without any 'close' event (a host
+   * that resets every session, a middlebox dropping the flow), so the session
+   * object survives while its requests answer nothing. A dead-channel failure
+   * retires the connection and runs the operation once more on a fresh
+   * session; an aborted call is never retried.
+   * @param op - the operation, handed the live session.
+   * @param signal - per-call abort signal.
+   * @returns the operation's value.
+   */
+  async withSftp<T>(op: (sftp: SFTPWrapper) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    let retried = false
+    for (;;) {
+      const sftp = await this.sftp()
+      try {
+        return await op(sftp)
+      } catch (err) {
+        if (retried || signal?.aborted === true || !isDeadChannelError(err)) throw err
+        retried = true
+        this.invalidate()
+      }
+    }
+  }
+
   private async connectWithRetry(): Promise<SshClientLike> {
     try {
       return await this.connect()
     } catch (err) {
-      if (!CHANNEL_DEAD_PATTERN.test(String((err as Error).message))) throw err
+      if (!isDeadChannelError(err)) throw err
       this.invalidate()
       return this.connect()
     }

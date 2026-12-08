@@ -304,6 +304,7 @@ export class RemoteWorld {
       commandTimeoutMs: this.config.commandTimeoutMs,
       maxOutputChars: this.config.maxOutputChars,
       maxFileBytes: this.config.maxFileBytes,
+      maxConnectionAgeMs: this.config.maxConnectionAgeMs,
     }
   }
 
