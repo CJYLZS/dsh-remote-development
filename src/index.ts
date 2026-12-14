@@ -110,6 +110,15 @@ function resolveWsl(ctx: Context, config: ResolvedConfig): WslRuntime | undefine
 /** Core services this plugin replaces via cordis.patch.yml. */
 const OWNED_SERVICES = ['fs', 'subprocess', 'shell'] as const
 
+const DUPLICATE_CORE_SERVICE_RE = /service "(?:fs|subprocess|shell)" has been registered/
+
+function hotInstallRestartError(occupied?: readonly string[]): Error {
+  const detail = occupied !== undefined && occupied.length > 0 ? ` (${occupied.join(', ')})` : ''
+  return new Error(
+    `Restart DSH to finish activating dsh-remote-development: built-in core service(s)${detail} stay active until restart.`,
+  )
+}
+
 /**
  * Plugin body: construct the world and mount every routing provider.
  * @param ctx - the plugin context; registrations are effects scoped to it.
@@ -117,14 +126,12 @@ const OWNED_SERVICES = ['fs', 'subprocess', 'shell'] as const
  */
 export function apply(ctx: Context, config: ResolvedConfig): void {
   // Hot-installing while DSH is running loads this plugin before cordis.patch.yml
-  // unloads the base fs-sandbox / subprocess / shell rows. Bail out cleanly with
-  // a restart hint instead of crashing Cordis on duplicate service registration.
-  const occupied = OWNED_SERVICES.filter((key) => ctx.get(key) !== undefined)
+  // unloads the base fs-sandbox / subprocess / shell rows. Pass strict=false so
+  // services on a disposing fiber are detected too, and surface a clear restart
+  // message in DSH's plugin status panel instead of Cordis's raw internal error.
+  const occupied = OWNED_SERVICES.filter((key) => ctx.get(key, false) !== undefined)
   if (occupied.length > 0) {
-    ctx.logger?.warn(
-      `dsh-remote-development: core service(s) already registered (${occupied.join(', ')}) — likely a hot install while DSH is running. Restart DSH so cordis.patch.yml disables the base providers and activates remote development.`,
-    )
-    return
+    throw hotInstallRestartError(occupied)
   }
 
   const world = new RemoteWorld(config)
@@ -141,40 +148,47 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
   // silently sending bash commands to PowerShell.
   const wsl = resolveWsl(ctx, config)
 
-  new RoutingFileSystem(ctx, world, config.commandTimeoutMs, config.maxFileBytes, {
-    cwd: process.cwd(),
-    diffBasisMaxBytes: LOCAL_FS_DIFF_BASIS_MAX_BYTES,
-    ...(wsl === undefined ? {} : { wsl }),
-  })
-  new RoutingSubprocessRuntime(ctx, world)
+  try {
+    new RoutingFileSystem(ctx, world, config.commandTimeoutMs, config.maxFileBytes, {
+      cwd: process.cwd(),
+      diffBasisMaxBytes: LOCAL_FS_DIFF_BASIS_MAX_BYTES,
+      ...(wsl === undefined ? {} : { wsl }),
+    })
+    new RoutingSubprocessRuntime(ctx, world)
 
-  // The routing executor is chosen by the HOST platform because only the
-  // local fallback is platform-bound: a Windows host has no local bash, so it
-  // twins the pwsh stack (local workdirs keep the inherited pwsh executor);
-  // POSIX hosts twin the bash stack. Both route anchor workdirs to the
-  // remote host's POSIX shell — the remote platform decides the remote
-  // dialect, never the host platform.
-  //
-  // The budgets go through the executor's OWN Config schema, not a hand-kept
-  // object: resolution is what turns each field into the live accessor the
-  // executor reads (`Volatile.get()`), and it is where schema defaults apply,
-  // so a field added upstream needs no change here. Schemastery performs that
-  // step inside resolve, which is why the resolved value needs the same
-  // assertion the executor's own constructor documents.
-  const shellBudgets = {
-    cwd: process.cwd(),
-    timeoutMs: SHELL_TIMEOUT_MS,
-    maxTimeoutMs: SHELL_MAX_TIMEOUT_MS,
-    maxOutputBytes: SHELL_MAX_OUTPUT_BYTES,
-    maxSpillBytes: SHELL_MAX_SPILL_BYTES,
-    graceMs: SHELL_GRACE_MS,
-  }
-  if (process.platform === 'win32') {
-    const resolved = SandboxPwshExecutor.Config(shellBudgets)
-    new RoutingPwshExecutor(ctx, resolved as unknown as PwshShellConfig, world, wsl)
-  } else {
-    const resolved = SandboxBashExecutor.Config(shellBudgets)
-    new RoutingBashExecutor(ctx, resolved as unknown as BashShellConfig, world)
+    // The routing executor is chosen by the HOST platform because only the
+    // local fallback is platform-bound: a Windows host has no local bash, so it
+    // twins the pwsh stack (local workdirs keep the inherited pwsh executor);
+    // POSIX hosts twin the bash stack. Both route anchor workdirs to the
+    // remote host's POSIX shell — the remote platform decides the remote
+    // dialect, never the host platform.
+    //
+    // The budgets go through the executor's OWN Config schema, not a hand-kept
+    // object: resolution is what turns each field into the live accessor the
+    // executor reads (`Volatile.get()`), and it is where schema defaults apply,
+    // so a field added upstream needs no change here. Schemastery performs that
+    // step inside resolve, which is why the resolved value needs the same
+    // assertion the executor's own constructor documents.
+    const shellBudgets = {
+      cwd: process.cwd(),
+      timeoutMs: SHELL_TIMEOUT_MS,
+      maxTimeoutMs: SHELL_MAX_TIMEOUT_MS,
+      maxOutputBytes: SHELL_MAX_OUTPUT_BYTES,
+      maxSpillBytes: SHELL_MAX_SPILL_BYTES,
+      graceMs: SHELL_GRACE_MS,
+    }
+    if (process.platform === 'win32') {
+      const resolved = SandboxPwshExecutor.Config(shellBudgets)
+      new RoutingPwshExecutor(ctx, resolved as unknown as PwshShellConfig, world, wsl)
+    } else {
+      const resolved = SandboxBashExecutor.Config(shellBudgets)
+      new RoutingBashExecutor(ctx, resolved as unknown as BashShellConfig, world)
+    }
+  } catch (err) {
+    if (err instanceof Error && DUPLICATE_CORE_SERVICE_RE.test(err.message)) {
+      throw hotInstallRestartError()
+    }
+    throw err
   }
 
   registerPrompt(ctx, world, wsl)

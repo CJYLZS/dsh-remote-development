@@ -399,21 +399,30 @@ test('a sibling plugin reads the service via ctx.get and disposal removes it cle
   }
 })
 
-test('apply skips registration cleanly with a restart warning when core services are already occupied', () => {
+test('apply surfaces a friendly restart error when core services are already occupied', () => {
   const root = tempDir()
-  const warnings: string[] = []
   const ctx = new Context()
   // Simulate a hot install while built-in fs-sandbox is still active.
   ctx.provide('fs', {} as never)
-  ;(ctx as unknown as { logger: { warn: (msg: string) => void } }).logger = {
-    warn: (msg: string) => { warnings.push(msg) },
-  }
   try {
-    assert.doesNotThrow(() => applyPlugin(ctx, baseConfig(root)))
+    const err = errorOf(() => applyPlugin(ctx, baseConfig(root)))
+    assert.match(err.message, /Restart DSH/)
+    assert.match(err.message, /\(fs\)/)
     assert.equal(ctx.get('remoteDevelopment'), undefined)
-    assert.equal(warnings.length, 1)
-    assert.match(warnings[0]!, /already registered \(fs\)/)
-    assert.match(warnings[0]!, /Restart DSH/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('apply catches Cordis duplicate-service error even when ctx.get returns undefined', () => {
+  const root = tempDir()
+  const ctx = new Context()
+  // Registered with value=undefined: ctx.get('fs', false) returns undefined,
+  // yet Cordis provide('fs', ...) still throws "service \"fs\" has been registered".
+  ctx.provide('fs')
+  try {
+    const err = errorOf(() => applyPlugin(ctx, baseConfig(root)))
+    assert.match(err.message, /Restart DSH/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
