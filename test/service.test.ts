@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import { apply as applyPlugin } from '../src/index.ts'
 import { RemoteDevelopmentService, summarizeMachine } from '../src/service.ts'
 import type { RemoteMachineSummary } from '../src/service.ts'
 import { RemoteWorld } from '../src/world.ts'
@@ -394,6 +395,26 @@ test('a sibling plugin reads the service via ctx.get and disposal removes it cle
     assert.equal(ctx.get('remoteDevelopment'), undefined)
   } finally {
     world.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('apply skips registration cleanly with a restart warning when core services are already occupied', () => {
+  const root = tempDir()
+  const warnings: string[] = []
+  const ctx = new Context()
+  // Simulate a hot install while built-in fs-sandbox is still active.
+  ctx.provide('fs', {} as never)
+  ;(ctx as unknown as { logger: { warn: (msg: string) => void } }).logger = {
+    warn: (msg: string) => { warnings.push(msg) },
+  }
+  try {
+    assert.doesNotThrow(() => applyPlugin(ctx, baseConfig(root)))
+    assert.equal(ctx.get('remoteDevelopment'), undefined)
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0]!, /already registered \(fs\)/)
+    assert.match(warnings[0]!, /Restart DSH/)
+  } finally {
     rmSync(root, { recursive: true, force: true })
   }
 })

@@ -107,12 +107,26 @@ function resolveWsl(ctx: Context, config: ResolvedConfig): WslRuntime | undefine
   return wsl
 }
 
+/** Core services this plugin replaces via cordis.patch.yml. */
+const OWNED_SERVICES = ['fs', 'subprocess', 'shell'] as const
+
 /**
  * Plugin body: construct the world and mount every routing provider.
  * @param ctx - the plugin context; registrations are effects scoped to it.
  * @param config - schemastery-validated plugin config.
  */
 export function apply(ctx: Context, config: ResolvedConfig): void {
+  // Hot-installing while DSH is running loads this plugin before cordis.patch.yml
+  // unloads the base fs-sandbox / subprocess / shell rows. Bail out cleanly with
+  // a restart hint instead of crashing Cordis on duplicate service registration.
+  const occupied = OWNED_SERVICES.filter((key) => ctx.get(key) !== undefined)
+  if (occupied.length > 0) {
+    ctx.logger?.warn(
+      `dsh-remote-development: core service(s) already registered (${occupied.join(', ')}) — likely a hot install while DSH is running. Restart DSH so cordis.patch.yml disables the base providers and activates remote development.`,
+    )
+    return
+  }
+
   const world = new RemoteWorld(config)
   ctx.effect(() => () => world.dispose(), 'dsh-remote-development.world')
 
