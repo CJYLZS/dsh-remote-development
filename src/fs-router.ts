@@ -11,6 +11,7 @@
  * @module dsh-remote-development/fs-router
  */
 
+import { realpathSync } from 'node:fs'
 import path from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { FsError, FsTargetKey } from '@deepseek-ai/dsh-fs'
@@ -176,6 +177,34 @@ export class RoutingFileSystem extends SandboxedFileSystem {
   override processPath(target: FsTarget): string {
     const remote = RoutingFileSystem.parseKey(target)
     if (remote === null) return super.processPath(target)
+    // DSH 0.2.2+ uses `fs.processPath(await fs.resolve(cwd))` as the canonical
+    // `session.header.cwd` (which `workspace.attachSession` then validates with
+    // host `realpath` against the anchor workspace directory). Map anchor-owned
+    // remote targets back to their host anchor path so sessions attach cleanly
+    // and retain the anchor routing key; `displayPath` stays the remote path.
+    let bestDir: string | null = null
+    let bestRootLen = -1
+    let bestRel = ''
+    for (const anchor of this.world.anchors?.() ?? []) {
+      const ref = this.world.machineForAnchor(anchor)
+      if (!ref || ref.machine.id !== remote.machineId) continue
+      const rel = relUnder(anchor.remoteRoot, remote.remotePath)
+      if (rel === null) continue
+      if (anchor.remoteRoot.length > bestRootLen) {
+        bestRootLen = anchor.remoteRoot.length
+        bestDir = anchor.dir
+        bestRel = rel
+      }
+    }
+    if (bestDir !== null) {
+      let hostBase = bestDir
+      try {
+        hostBase = realpathSync(bestDir)
+      } catch {
+        // Anchor may not exist on disk in synthetic tests; fall back to anchor.dir.
+      }
+      return bestRel === '' ? hostBase : path.join(hostBase, ...bestRel.split('/'))
+    }
     return remote.remotePath
   }
 

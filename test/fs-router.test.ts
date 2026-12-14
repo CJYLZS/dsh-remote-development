@@ -239,3 +239,36 @@ test('a remote stream heals a dead session before its first chunk', async () => 
   for await (const chunk of await fs.streamText(target)) text += chunk
   assert.equal(text, 'streamed text')
 })
+
+test('processPath maps anchor-owned remote targets back to the host anchor directory', async () => {
+  const anchorDir = await mkdtemp(path.join(tmpdir(), 'rdv-anchor-proc-'))
+  try {
+    const anchor = { dir: anchorDir, remoteRoot: '/srv/app', meta: { username: 'dev', host: 'host', port: 22 } }
+    const world = {
+      anchors: () => [anchor],
+      classifyHostPath: (p: string) => {
+        const norm = path.normalize(p)
+        if (norm === path.normalize(anchorDir)) return { kind: 'remote', route: { anchor, remotePath: '/srv/app' } }
+        if (norm === path.normalize(path.join(anchorDir, 'src', 'a.ts'))) {
+          return { kind: 'remote', route: { anchor, remotePath: '/srv/app/src/a.ts' } }
+        }
+        return { kind: 'local' }
+      },
+      classifyRemotePath: () => null,
+      machineForAnchor: () => MACHINE,
+      machineById: (id: string) => (id === MACHINE.machine.id ? MACHINE : null),
+      poolFor: () => stubPool(new WindowSftp(Buffer.alloc(0)) as unknown as SFTPWrapper),
+    } as unknown as RemoteWorld
+
+    const fs = await bootRouter(world)
+    const rootTarget = await fs.resolve(anchorDir)
+    assert.equal(rootTarget.displayPath, '/srv/app')
+    assert.equal(fs.processPath(rootTarget).toLowerCase(), path.normalize(anchorDir).toLowerCase())
+
+    const nestedTarget = await fs.resolve(path.join(anchorDir, 'src', 'a.ts'))
+    assert.equal(nestedTarget.displayPath, '/srv/app/src/a.ts')
+    assert.equal(fs.processPath(nestedTarget).toLowerCase(), path.join(anchorDir, 'src', 'a.ts').toLowerCase())
+  } finally {
+    await rm(anchorDir, { recursive: true, force: true })
+  }
+})
