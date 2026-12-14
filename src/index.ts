@@ -20,6 +20,9 @@
  *   • a session-scoped system-prompt section naming the remote root, plus a
  *     cache-safe runtime context describing the WSL shell when it is usable.
  *   • JSON routes for the Web client (machine registry + workspace picker).
+ *   • `ctx.remoteDevelopment` — a secret-free service peer plugins read via
+ *     `ctx.get('remoteDevelopment')` to discover machines/anchors, ensure an
+ *     anchor on demand, and map local anchor paths back to remote coordinates.
  *
  * No model tools are added: the agent uses the SAME tools as a local
  * workspace, and the plugin translates execution to the remote host.
@@ -42,8 +45,12 @@ import { registerToolVisibility } from './tool-visibility.ts'
 import { registerRoutes } from './routes.ts'
 import { createWslRuntime, registerShellToolFact } from './wsl.ts'
 import type { ShellEnvTarget, WslRuntime } from './wsl.ts'
+import { RemoteDevelopmentService } from './service.ts'
 
 export const name = 'dsh-remote-development'
+
+export { RemoteDevelopmentService }
+export type { EnsureAnchorResult, RemoteAnchorSummary, RemoteMachineSummary } from './service.ts'
 
 /**
  * Service dependencies, declared at module level because this is a namespace
@@ -108,6 +115,12 @@ function resolveWsl(ctx: Context, config: ResolvedConfig): WslRuntime | undefine
 export function apply(ctx: Context, config: ResolvedConfig): void {
   const world = new RemoteWorld(config)
   ctx.effect(() => () => world.dispose(), 'dsh-remote-development.world')
+
+  // The secret-free peer service: constructing it registers it as
+  // `remoteDevelopment` on this fiber (removed automatically on unload), so
+  // sibling plugins can discover it optionally via ctx.get(...) without an
+  // inject declaration.
+  new RemoteDevelopmentService(ctx, world)
 
   // WSL: the dialect signal must exist before the executor can route a bash
   // call into WSL, so an absent shellEnv registry disables the mode instead of
