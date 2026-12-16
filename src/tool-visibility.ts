@@ -231,6 +231,45 @@ export function registerToolVisibility(
       const remote = world.classifyHostPath(cwd).kind === 'remote'
       const dynamic = needsDynamicBashVisibility(world, wsl, localPlatform, cwd)
       const registered = (name: string): boolean => scope.tools.get(name) !== undefined
+      if (remote) {
+        keepRemoteSessionCallable(scope.tools, (message) => ctx.logger.warn(message))
+        let disposePwshDeny: (() => void) | undefined
+        let disposePresetListener: (() => void) | undefined
+        const syncRemotePwsh = (): void => {
+          if (disposePwshDeny !== undefined) return
+          if (!registered('pwsh')) return
+          try {
+            disposePwshDeny = scope.tools.restrict({ deny: ['pwsh'] })
+            disposePresetListener?.()
+            disposePresetListener = undefined
+          } catch {
+            // Scope-local pwsh registrations cannot be named in restrict(); guard below covers them.
+          }
+        }
+        syncRemotePwsh()
+        if (typeof scope.tools.guard === 'function') {
+          scope.tools.guard((execution) => execution.name === 'pwsh'
+            ? 'pwsh is unavailable in this POSIX workspace; use the bash tool instead.'
+            : undefined)
+        }
+        // Preset-scoped compositions (e.g. web-app) bind `tool-pwsh` only after
+        // `agent-preset/selected`, so watch only while pwsh has not been hidden yet.
+        if (disposePwshDeny === undefined) {
+          disposePresetListener = ctx.on('session/event', (eventSession, event) => {
+            if ((event as { type: string }).type !== 'agent-preset/selected') return
+            if (eventSession.id !== agent.session?.id) return
+            syncRemotePwsh()
+          })
+        }
+        scope.effect(() => () => {
+          disposePresetListener?.()
+          disposePresetListener = undefined
+          if (disposePwshDeny === undefined) return
+          disposePwshDeny()
+          disposePwshDeny = undefined
+        }, 'dsh-remote-development: remote pwsh visibility')
+        return
+      }
       // An empty deny list must not register: the restriction API treats an
       // empty filter as a configuration bug and fails loud.
       if (!dynamic) {
@@ -243,10 +282,6 @@ export function registerToolVisibility(
           effectiveSandboxMode(ctx, agent.session),
         )
         if (deny.length > 0) scope.tools.restrict({ deny })
-      }
-      if (remote) {
-        keepRemoteSessionCallable(scope.tools, (message) => ctx.logger.warn(message))
-        return
       }
       if (!dynamic) return
 
