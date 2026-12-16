@@ -235,6 +235,7 @@ export function RemoteFlow(props: DirectoryFlowOwnerProps & FlowInjected): React
     'aria-modal': true,
     'aria-label': t('picker.title'),
     onKeyDown: (e: React.KeyboardEvent) => { if (e.key === 'Escape') onCancel() },
+    onWheel: (e: React.WheelEvent) => { e.stopPropagation() },
   },
     createElement('div', { className: 'rdv-sheet' },
       createElement('div', { className: 'rdv-sheetHead' },
