@@ -8,6 +8,9 @@
 export interface ClientMachine {
   id: string
   name: string
+  kind?: 'ssh' | 'wsl'
+  /** WSL distribution name (present on built-in WSL machines). */
+  distro?: string
   host: string
   port: number
   username: string

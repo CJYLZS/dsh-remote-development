@@ -43,7 +43,7 @@ import { RoutingBashExecutor, RoutingPwshExecutor } from './shell-router.ts'
 import { registerPrompt } from './prompt.ts'
 import { registerToolVisibility } from './tool-visibility.ts'
 import { registerRoutes } from './routes.ts'
-import { createWslRuntime, registerShellToolFact } from './wsl.ts'
+import { createWslRuntime, detectWsl, registerShellToolFact } from './wsl.ts'
 import type { ShellEnvTarget, WslRuntime } from './wsl.ts'
 import { RemoteDevelopmentService } from './service.ts'
 
@@ -134,7 +134,16 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
     throw hotInstallRestartError(occupied)
   }
 
-  const world = new RemoteWorld(config)
+  // WSL: the dialect signal must exist before the executor can route a bash
+  // call into WSL, so an absent shellEnv registry disables the mode instead of
+  // silently sending bash commands to PowerShell.
+  const wsl = resolveWsl(ctx, config)
+  // WSL machines/anchors do not depend on the bash dialect signal, so they are
+  // active whenever WSL is enabled on Windows and the host reports distros.
+  const wslDetection = config.wsl.enabled && process.platform === 'win32'
+    ? (wsl?.detection ?? detectWsl())
+    : undefined
+  const world = new RemoteWorld(config, wslDetection)
   ctx.effect(() => () => world.dispose(), 'dsh-remote-development.world')
 
   // The secret-free peer service: constructing it registers it as
@@ -142,11 +151,6 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
   // sibling plugins can discover it optionally via ctx.get(...) without an
   // inject declaration.
   new RemoteDevelopmentService(ctx, world)
-
-  // WSL: the dialect signal must exist before the executor can route a bash
-  // call into WSL, so an absent shellEnv registry disables the mode instead of
-  // silently sending bash commands to PowerShell.
-  const wsl = resolveWsl(ctx, config)
 
   try {
     new RoutingFileSystem(ctx, world, config.commandTimeoutMs, config.maxFileBytes, {

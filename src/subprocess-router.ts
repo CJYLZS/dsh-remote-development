@@ -21,6 +21,10 @@
  */
 
 import { Context } from '@deepseek-ai/cordis'
+import { spawn } from 'node:child_process'
+import type { ChildProcess } from 'node:child_process'
+import { PassThrough } from 'node:stream'
+import type { Duplex, Readable, Writable } from 'node:stream'
 import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local'
 import type {
   SubprocessHandle,
@@ -36,6 +40,8 @@ import { RemoteWorld } from './world.ts'
 import type { MachineRef } from './world.ts'
 import { unconfiguredMachineMessage } from './world.ts'
 import { argvToRemoteCommand, shq } from './paths.ts'
+import { isWslMachine } from './registry.ts'
+import { WSL_PID_MARKER, wslChildEnv } from './wsl.ts'
 
 /** Tail-keeping byte buffer with whole-stream offset reads. */
 class CollectBuffer {
@@ -273,6 +279,232 @@ class RemoteSpawnHandle implements SubprocessHandle {
   }
 }
 
+/** Test seams for the WSL subprocess branch. */
+export interface WslSpawnHooks {
+  /** Replaces the real `wsl.exe` spawn. */
+  spawnProcess?: (args: readonly string[], env: NodeJS.ProcessEnv) => ChildProcess
+  /** Replaces the out-of-band Linux process-group kill. */
+  killProcess?: (pid: number, signal: 'TERM' | 'KILL') => void
+}
+
+/**
+ * One WSL-managed process. The argv runs through `wsl.exe -e bash -c` behind
+ * the same cd guard as the SSH branch; stdout/stderr use {@link CollectBuffer}
+ * for the collected dispositions, and the script's leading PID marker lets
+ * `terminate()` kill the whole Linux process group.
+ */
+export class WslSpawnHandle implements SubprocessHandle {
+  readonly pid = -1
+  readonly done: Promise<SubprocessOutcome>
+  private readonly spec: SubprocessSpawnSpec
+  private readonly distro: string
+  private readonly hooks: WslSpawnHooks
+  private child: ChildProcess | undefined
+  private stdoutBuffer: CollectBuffer | undefined
+  private stderrBuffer: CollectBuffer | undefined
+  private stdoutStream: PassThrough | undefined
+  private remotePid: number | null = null
+  private settled = false
+  private terminated = false
+  private markerDone = false
+  private markerPending: Buffer = Buffer.alloc(0)
+  private readonly resolveDone: (outcome: SubprocessOutcome) => void
+  private readonly rejectDone: (err: Error) => void
+
+  /**
+   * Start the WSL process for one spec.
+   * @param world - remote world (config access).
+   * @param machine - target WSL machine ref.
+   * @param remotePath - the mapped Linux cwd.
+   * @param spec - fully-specified spawn request.
+   * @param hooks - optional test seams.
+   */
+  constructor(
+    world: RemoteWorld,
+    machine: MachineRef,
+    remotePath: string,
+    spec: SubprocessSpawnSpec,
+    hooks: WslSpawnHooks = {},
+  ) {
+    this.spec = spec
+    this.distro = machine.machine.distro ?? ''
+    this.hooks = hooks
+    let resolveDone!: (outcome: SubprocessOutcome) => void
+    let rejectDone!: (err: Error) => void
+    this.done = new Promise<SubprocessOutcome>((resolve, reject) => {
+      resolveDone = resolve
+      rejectDone = reject
+    })
+    this.resolveDone = resolveDone
+    this.rejectDone = rejectDone
+    if (spec.signal) {
+      if (spec.signal.aborted) this.terminate()
+      else spec.signal.addEventListener('abort', () => this.terminate(), { once: true })
+    }
+    try {
+      this.start(world, remotePath)
+    } catch (err) {
+      this.fail(err instanceof Error ? err : new Error(String(err)))
+    }
+  }
+
+  private start(world: RemoteWorld, remotePath: string): void {
+    const spec = this.spec
+    const remoteArgv = rewriteRipgrep(spec.argv, world.config.remoteRipgrep)
+    const command = buildRemoteCommand(remoteArgv, spec.env)
+    const stdinRedirect = spec.stdio.stdin === 'ignore' ? ' < /dev/null' : ''
+    const guarded = `cd ${shq(remotePath)} || { echo ${shq(`cannot use remote working directory ${remotePath}`)} >&2; exit 125; }\n`
+      + `printf '${WSL_PID_MARKER}%s\\n' "$$"\n`
+      + `${command}${stdinRedirect}`
+    const args = [...(this.distro ? ['-d', this.distro] : []), '-e', 'bash', '-c', guarded]
+    const env = wslChildEnv()
+    const child = this.hooks.spawnProcess !== undefined
+      ? this.hooks.spawnProcess(args, env)
+      : spawn('wsl.exe', args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env })
+    this.child = child
+    this.attach(child)
+  }
+
+  private attach(child: ChildProcess): void {
+    const spec = this.spec
+    const stdoutMode = spec.stdio.stdout
+    const stderrMode = spec.stdio.stderr
+    this.stdoutBuffer = typeof stdoutMode === 'object' ? new CollectBuffer(stdoutMode.maxBytes) : undefined
+    this.stderrBuffer = typeof stderrMode === 'object' ? new CollectBuffer(stderrMode.maxBytes) : undefined
+    if (stdoutMode === 'pipe') this.stdoutStream = new PassThrough()
+    child.stdout?.on('data', (chunk: Buffer) => { this.ingestStdout(chunk) })
+    if (stderrMode !== 'pipe') {
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (this.stderrBuffer) this.stderrBuffer.push(new Uint8Array(chunk))
+        else if (stderrMode === 'inherit') process.stderr.write(chunk)
+      })
+    }
+    if (spec.stdio.stdin === 'ignore') {
+      try { child.stdin?.end() } catch { /* stdin already closed */ }
+    } else if (spec.stdio.stdin !== 'pipe') {
+      try {
+        child.stdin?.write(spec.stdio.stdin.data, 'utf8')
+        child.stdin?.end()
+      } catch { /* stdin already closed */ }
+    }
+    child.on('error', (err: Error) => { this.fail(err) })
+    child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
+      this.finish({ exitCode: typeof code === 'number' ? code : null, signal: signal ?? null })
+    })
+    if (this.terminated) this.signalProcess('TERM')
+  }
+
+  private ingestStdout(chunk: Buffer): void {
+    if (this.markerDone) {
+      this.deliverStdout(chunk)
+      return
+    }
+    this.markerPending = this.markerPending.length === 0 ? chunk : Buffer.concat([this.markerPending, chunk])
+    const newline = this.markerPending.indexOf(0x0a)
+    if (newline < 0) return
+    const line = this.markerPending.subarray(0, newline).toString('utf8')
+    const rest = this.markerPending.subarray(newline + 1)
+    this.markerPending = Buffer.alloc(0)
+    const at = line.indexOf(WSL_PID_MARKER)
+    if (at >= 0) {
+      const pid = Number.parseInt(line.slice(at + WSL_PID_MARKER.length), 10)
+      if (Number.isFinite(pid)) {
+        this.remotePid = pid
+        if (this.terminated) this.signalProcess('TERM')
+      }
+    }
+    this.markerDone = true
+    if (rest.length > 0) this.deliverStdout(rest)
+  }
+
+  private deliverStdout(data: Buffer): void {
+    if (this.stdoutBuffer) this.stdoutBuffer.push(new Uint8Array(data))
+    else if (this.spec.stdio.stdout === 'inherit') process.stdout.write(data)
+    else this.stdoutStream?.write(data)
+  }
+
+  private finish(outcome: SubprocessOutcome): void {
+    if (this.settled) return
+    this.settled = true
+    this.resolveDone(outcome)
+  }
+
+  private fail(err: Error): void {
+    if (this.settled) return
+    this.settled = true
+    this.rejectDone(err)
+  }
+
+  get stdin(): Writable | undefined {
+    if (this.spec.stdio.stdin !== 'pipe') return undefined
+    return this.child?.stdin ?? undefined
+  }
+
+  get stdout(): Readable | undefined {
+    if (this.spec.stdio.stdout !== 'pipe') return undefined
+    return this.stdoutStream
+  }
+
+  get stderr(): Readable | undefined {
+    if (this.spec.stdio.stderr !== 'pipe') return undefined
+    return this.child?.stderr ?? undefined
+  }
+
+  get collected(): { stdout?: SubprocessOutputReader; stderr?: SubprocessOutputReader } {
+    return {
+      ...this.stdoutBuffer ? { stdout: readerOf(this.stdoutBuffer) } : {},
+      ...this.stderrBuffer ? { stderr: readerOf(this.stderrBuffer) } : {},
+    }
+  }
+
+  get control(): Duplex | undefined {
+    return undefined
+  }
+
+  terminate(): void {
+    if (this.terminated || this.settled) return
+    this.terminated = true
+    this.signalProcess('TERM')
+    const grace = Math.min(Math.max(this.spec.graceMs, 0), 3_000)
+    const escalate = setTimeout(() => {
+      if (!this.settled) this.signalProcess('KILL')
+    }, grace)
+    escalate.unref()
+  }
+
+  private signalProcess(scope: 'TERM' | 'KILL'): void {
+    const pid = this.remotePid
+    if (pid !== null) {
+      if (this.hooks.killProcess !== undefined) {
+        this.hooks.killProcess(pid, scope)
+        return
+      }
+      const script = `kill -${scope} -- -${pid} 2>/dev/null || kill -${scope} ${pid} 2>/dev/null || true`
+      const args = [...(this.distro ? ['-d', this.distro] : []), '-e', 'bash', '-c', script]
+      const killer = spawn('wsl.exe', args, { windowsHide: true, stdio: 'ignore', env: wslChildEnv() })
+      killer.on('error', () => { /* best effort: channel close still tears down */ })
+      return
+    }
+    try {
+      if (scope === 'KILL') this.child?.kill('SIGKILL')
+      else this.child?.kill()
+    } catch { /* already exited */ }
+  }
+
+  async waitForExit(signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) return false
+    return Promise.race([
+      this.done.then(() => true),
+      ...signal
+        ? [new Promise<false>((resolve) => {
+            const onAbort = (): void => resolve(false)
+            signal.addEventListener('abort', onAbort, { once: true })
+          })]
+        : [],
+    ])
+  }
+}
+
 /**
  * Re-point the packaged ripgrep binary at the remote `rg` command.
  * @param argv - the local argv vector.
@@ -308,14 +540,17 @@ function buildRemoteCommand(argv: readonly string[], env: NodeJS.ProcessEnv | un
  */
 export class RoutingSubprocessRuntime extends LocalSubprocessRuntime {
   private readonly world: RemoteWorld
+  private readonly wslHooks: WslSpawnHooks
 
   /**
    * @param ctx - plugin context.
    * @param world - the remote world coordinator.
+   * @param wslHooks - test seams for the WSL branch.
    */
-  constructor(ctx: Context, world: RemoteWorld) {
+  constructor(ctx: Context, world: RemoteWorld, wslHooks: WslSpawnHooks = {}) {
     super(ctx)
     this.world = world
+    this.wslHooks = wslHooks
   }
 
   override spawn(spec: SubprocessSpawnSpec): SubprocessHandle {
@@ -325,6 +560,9 @@ export class RoutingSubprocessRuntime extends LocalSubprocessRuntime {
     // Refuse instead of falling back: a local spawn would silently run the
     // command on the wrong host.
     if (!machine) throw new Error(unconfiguredMachineMessage(route.route.anchor))
+    if (isWslMachine(machine.machine)) {
+      return new WslSpawnHandle(this.world, machine, route.route.remotePath, spec, this.wslHooks)
+    }
     return new RemoteSpawnHandle(this.world, machine, route.route.remotePath, spec)
   }
 

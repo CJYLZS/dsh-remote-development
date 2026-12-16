@@ -13,6 +13,7 @@ const CSS = `
 .rdv-cardMain { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
 .rdv-cardName { color: var(--dsw-alias-label-primary); font-size: 14px; font-weight: 510; line-height: 20px; display: flex; align-items: center; gap: 8px; }
 .rdv-cardHost { color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rdv-badge { flex: none; padding: 0 6px; border: 1px solid var(--dsw-alias-border-l3); border-radius: 999px; color: var(--dsw-alias-label-secondary); font-size: 10px; font-weight: 600; line-height: 16px; letter-spacing: 0.04em; }
 .rdv-cardActions { display: flex; align-items: center; gap: 4px; flex: none; }
 .rdv-form { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; background: var(--dsw-alias-bg-layer-2); }
 .rdv-row { display: flex; gap: 10px; }

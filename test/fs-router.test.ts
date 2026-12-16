@@ -1,17 +1,53 @@
 import { test } from 'node:test'
 import { strict as assert } from 'node:assert'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import { Context, Service } from '@deepseek-ai/cordis'
-import { FsError } from '@deepseek-ai/dsh-fs'
+import { FsError, FsTargetKey } from '@deepseek-ai/dsh-fs'
 import type { Stats, SFTPWrapper } from 'ssh2'
-import type { SandboxMode } from '@deepseek-ai/dsh-sandbox'
+import type { SandboxExecutionPolicy, SandboxMode } from '@deepseek-ai/dsh-sandbox'
 import { RoutingFileSystem } from '../src/fs-router.ts'
-import type { MachineRef, RemoteWorld } from '../src/world.ts'
+import { RemoteWorld } from '../src/world.ts'
+import type { MachineRef } from '../src/world.ts'
 import { SshPool } from '../src/pool.ts'
 import type { PoolTarget, SshClientLike } from '../src/pool.ts'
+import type { Config } from '../src/config.ts'
+import type { WslDetection } from '../src/wsl.ts'
+import type { WslIoOptions } from '../src/wsl-io.ts'
+
+function baseConfig(anchorRoot: string): Config {
+  return {
+    host: '',
+    port: 22,
+    username: '',
+    password: '',
+    privateKeyPath: '',
+    passphrase: '',
+    workspace: '',
+    commandTimeoutMs: 20000,
+    connectTimeoutMs: 15000,
+    maxOutputChars: 200000,
+    maxFileBytes: 52428800,
+    maxConnectionAgeMs: 0,
+    hostKeyMode: 'accept-new',
+    useAgent: false,
+    keyboardInteractive: false,
+    proxy: { host: '', port: 22, username: '', password: '', privateKeyPath: '', passphrase: '' },
+    auditLog: false,
+    anchorRoot,
+    remoteRipgrep: 'rg',
+    wsl: { enabled: true, distro: '' },
+  }
+}
+
+const WSL_DETECTION: WslDetection = {
+  available: true,
+  distros: ['Ubuntu'],
+  defaultDistro: 'Ubuntu',
+  reason: '',
+}
 
 /** The remote path the stub world routes to the stub machine. */
 const REMOTE_FILE = '/remote/a.txt'
@@ -166,10 +202,10 @@ class StubPolicy extends Service {
  * the base classes' constructor reads resolve, and the router registers as
  * `fs`.
  */
-async function bootRouter(world: RemoteWorld): Promise<RoutingFileSystem> {
+async function bootRouter(world: RemoteWorld, wslIo: WslIoOptions = {}): Promise<RoutingFileSystem> {
   const ctx = new Context()
   await ctx.plugin(StubPolicy)
-  return new RoutingFileSystem(ctx, world, 1000, 0, { cwd: process.cwd(), diffBasisMaxBytes: 1024 })
+  return new RoutingFileSystem(ctx, world, 1000, 0, { cwd: process.cwd(), diffBasisMaxBytes: 1024 }, wslIo)
 }
 
 test('readByteRange routes a remote target to the machine window read', async () => {
@@ -272,3 +308,142 @@ test('processPath maps anchor-owned remote targets back to the host anchor direc
     await rm(anchorDir, { recursive: true, force: true })
   }
 })
+
+/** A real world with one WSL anchor plus a temp data root for the resolver. */
+async function wslWorld(): Promise<{
+  root: string
+  dataRoot: string
+  world: RemoteWorld
+  anchorDir: string
+  wslIo: WslIoOptions
+  cleanup: () => Promise<void>
+}> {
+  const root = await mkdtemp(path.join(tmpdir(), 'rdv-fs-wsl-world-'))
+  const dataRoot = await mkdtemp(path.join(tmpdir(), 'rdv-fs-wsl-data-'))
+  const world = new RemoteWorld(baseConfig(root), WSL_DETECTION)
+  const machine = world.machineById('wsl:Ubuntu')!.machine
+  const anchorDir = world.createAnchor(machine, '/home/dev/app')
+  const wslIo: WslIoOptions = {
+    resolve: (_distro, linuxPath) => path.join(dataRoot, ...linuxPath.split('/').filter(Boolean)),
+  }
+  return {
+    root,
+    dataRoot,
+    world,
+    anchorDir,
+    wslIo,
+    cleanup: async () => {
+      world.dispose()
+      await rm(root, { recursive: true, force: true })
+      await rm(dataRoot, { recursive: true, force: true })
+    },
+  }
+}
+
+const DANGER: SandboxExecutionPolicy = { mode: 'danger-full-access', workspaceRoot: process.cwd() }
+
+test('a WSL anchor routes every fs operation through the native WSL backend', async () => {
+  const h = await wslWorld()
+  try {
+    const fs = await bootRouter(h.world, h.wslIo)
+    const target = await fs.resolve(path.join(h.anchorDir, 'src', 'a.txt'))
+    assert.equal(target.displayPath, '/home/dev/app/src/a.txt')
+
+    const written = await fs.writeText(target, 'hello\nworld\n', undefined, undefined, DANGER)
+    assert.equal(written.operation, 'create')
+    assert.equal(await readTextAt(h.dataRoot, 'home/dev/app/src/a.txt'), 'hello\nworld\n')
+
+    assert.equal(await fs.readText(target), 'hello\nworld\n')
+    assert.equal((await fs.stat(target))?.type, 'file')
+    assert.equal(Buffer.from(await fs.readBytes(target, undefined, 0)).toString('utf8'), 'hello\nworld\n')
+    assert.equal(Buffer.from(await fs.readByteRange(target, { offset: 6, length: 5 })).toString('utf8'), 'world')
+    let streamed = ''
+    for await (const chunk of await fs.streamText(target)) streamed += chunk
+    assert.equal(streamed, 'hello\nworld\n')
+
+    const parent = await fs.resolve(path.join(h.anchorDir, 'src'))
+    const rows = await fs.listDir(parent)
+    assert.deepEqual(rows.map((row) => row.name), ['a.txt'])
+    assert.equal(rows[0]?.target.displayPath, '/home/dev/app/src/a.txt')
+
+    const edited = await fs.editText(target, { oldString: 'world', newString: 'WSL', replaceAll: false }, undefined, undefined, DANGER)
+    assert.equal(edited.after, 'hello\nWSL\n')
+    assert.equal(await readTextAt(h.dataRoot, 'home/dev/app/src/a.txt'), 'hello\nWSL\n')
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('processPath maps a WSL anchor target back to its host anchor directory', async () => {
+  const h = await wslWorld()
+  try {
+    const fs = await bootRouter(h.world, h.wslIo)
+    const rootTarget = await fs.resolve(h.anchorDir)
+    assert.equal(rootTarget.displayPath, '/home/dev/app')
+    assert.equal(fs.processPath(rootTarget).toLowerCase(), path.normalize(h.anchorDir).toLowerCase())
+    const nested = await fs.resolve(path.join(h.anchorDir, 'src', 'a.ts'))
+    assert.equal(nested.displayPath, '/home/dev/app/src/a.ts')
+    assert.equal(fs.processPath(nested).toLowerCase(), path.join(h.anchorDir, 'src', 'a.ts').toLowerCase())
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('an unconfigured WSL target names the distribution in a readable refusal', async () => {
+  const world = {
+    classifyHostPath: () => ({ kind: 'local' }),
+    classifyRemotePath: () => null,
+    machineForAnchor: () => null,
+    machineById: () => null,
+    poolFor: () => { throw new Error('no SSH pool expected for a WSL target') },
+  } as unknown as RemoteWorld
+  const fs = await bootRouter(world)
+  const target = {
+    targetKey: FsTargetKey(`rdv:${JSON.stringify(['wsl:Ubuntu', '/home/dev/app/a.txt'])}`),
+    displayPath: '/home/dev/app/a.txt',
+  }
+  await assert.rejects(
+    () => fs.stat(target),
+    (err: FsError) => err.code === 'FS_IO_ERROR'
+      && /WSL distribution/.test(err.message)
+      && /Ubuntu/.test(err.message)
+      && /no longer available/.test(err.message),
+  )
+})
+
+test('WSL anchor mutations follow the remote sandbox policy: anchor and /tmp allowed, /etc denied', async () => {
+  const h = await wslWorld()
+  try {
+    const fs = await bootRouter(h.world, h.wslIo)
+    const inAnchor = await fs.resolve(path.join(h.anchorDir, 'allowed.txt'))
+    const writePolicy: SandboxExecutionPolicy = { mode: 'workspace-write', workspaceRoot: h.anchorDir }
+    await fs.writeText(inAnchor, 'ok', undefined, undefined, writePolicy)
+
+    const tmpTarget = {
+      targetKey: FsTargetKey(`rdv:${JSON.stringify(['wsl:Ubuntu', '/tmp/wsl-ok.txt'])}`),
+      displayPath: '/tmp/wsl-ok.txt',
+    }
+    await fs.writeText(tmpTarget, 'tmp ok', undefined, undefined, writePolicy)
+    assert.equal(await readTextAt(h.dataRoot, 'tmp/wsl-ok.txt'), 'tmp ok')
+
+    const etcTarget = {
+      targetKey: FsTargetKey(`rdv:${JSON.stringify(['wsl:Ubuntu', '/etc/wsl-no.txt'])}`),
+      displayPath: '/etc/wsl-no.txt',
+    }
+    await assert.rejects(
+      () => fs.writeText(etcTarget, 'no', undefined, undefined, writePolicy),
+      (err: FsError) => err.code === 'FS_SANDBOX_DENIED',
+    )
+    await assert.rejects(
+      () => fs.writeText(inAnchor, 'no', undefined, undefined, { mode: 'read-only', workspaceRoot: h.anchorDir }),
+      (err: FsError) => err.code === 'FS_SANDBOX_DENIED',
+    )
+  } finally {
+    await h.cleanup()
+  }
+})
+
+/** Read one file under a test's data root. */
+async function readTextAt(root: string, relative: string): Promise<string> {
+  return readFile(path.join(root, ...relative.split('/')), 'utf8')
+}

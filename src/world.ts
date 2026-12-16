@@ -15,11 +15,12 @@ import { samePoolTarget, SshPool, UnsupportedRemoteError } from './pool.ts'
 import type { PoolTarget, PoolTunables } from './pool.ts'
 import { ANCHOR_META_FILE, createAnchorDir, matchRemotePath, scanAnchors } from './anchors.ts'
 import type { AnchorInfo, AnchorMeta } from './anchors.ts'
-import { loadRegistry, machineId, registryExists, saveRegistry, sanitizeMachine } from './registry.ts'
+import { isWslMachine, loadRegistry, machineId, registryExists, saveRegistry, sanitizeMachine, wslMachineId } from './registry.ts'
 import type { MachineInput } from './registry.ts'
 import type { Machine, RegistryData } from './registry.ts'
 import type { Config } from './config.ts'
 import { normalizeRemotePath } from './paths.ts'
+import type { WslDetection } from './wsl.ts'
 
 /** Harness home: `DSH_HOME` when set, else `~/.dsh`. */
 export function dshHome(): string {
@@ -46,18 +47,45 @@ export interface AuditTarget {
  */
 export class RemoteWorld {
   readonly config: Config
+  /**
+   * The WSL distro `wsl:default` (and the bare `wsl` query) resolves to:
+   * the explicitly configured distro, else the host's default distro.
+   */
+  readonly defaultWslDistro: string
   private readonly registryFile: string
   private readonly knownHostsFile: string
   private readonly anchorRoot: string
   private registry: RegistryData
   private anchorCache: AnchorInfo[] | null = null
   private readonly pools = new Map<string, SshPool>()
+  /** Read-only WSL machines synthesized from the host's detected distros. */
+  private readonly wslMachines: Machine[]
 
   /**
    * @param config - validated plugin config.
+   * @param wslDetection - host WSL detection; its distros become read-only
+   *   built-in machines and are never written to `machines.json`.
    */
-  constructor(config: Config) {
+  constructor(config: Config, wslDetection?: WslDetection) {
     this.config = config
+    this.defaultWslDistro = config.wsl.distro.trim() || wslDetection?.defaultDistro || ''
+    this.wslMachines = (wslDetection?.distros ?? []).map(distro => ({
+      id: wslMachineId(distro),
+      name: distro,
+      kind: 'wsl' as const,
+      distro,
+      host: 'wsl',
+      port: 0,
+      username: '',
+      password: '',
+      privateKeyPath: '',
+      passphrase: '',
+      useAgent: false,
+      keyboardInteractive: false,
+      hostKeyMode: 'off',
+      workspace: '',
+      color: '',
+    }))
     const base = config.anchorRoot.trim() || path.join(dshHome(), 'remote-workspaces')
     this.anchorRoot = base
     this.registryFile = path.join(base, 'machines.json')
@@ -92,9 +120,9 @@ export class RemoteWorld {
 
   // ── machines ──────────────────────────────────────────────────────────────
 
-  /** All saved machines, plus the config default when no registry exists. */
+  /** All saved SSH machines followed by the built-in WSL machines. */
   listMachines(): Machine[] {
-    return [...this.registry.machines]
+    return [...this.registry.machines.filter((m) => !isWslMachine(m) && !m.id.startsWith('wsl:')), ...this.wslMachines]
   }
 
   /**
@@ -108,6 +136,11 @@ export class RemoteWorld {
    */
   upsertMachine(raw: MachineInput): Machine {
     const machine = sanitizeMachine(raw)
+    if (isWslMachine(machine) || machine.id.startsWith('wsl:')) {
+      throw new Error(
+        `the WSL machine ${machine.id} is built in and read-only — WSL distributions come from the host's installed distros and are never saved`,
+      )
+    }
     const stored = this.registry.machines.find((m) => m.id === machine.id)
     if (stored === undefined) {
       this.registry.machines.push(machine)
@@ -134,6 +167,7 @@ export class RemoteWorld {
    * @returns true when a machine was removed.
    */
   removeMachine(id: string): boolean {
+    if (id.startsWith('wsl:')) return false
     const index = this.registry.machines.findIndex((m) => m.id === id)
     if (index < 0) return false
     this.registry.machines.splice(index, 1)
@@ -155,6 +189,11 @@ export class RemoteWorld {
    * @returns the machine reference, or null when unresolvable.
    */
   machineForMeta(meta: AnchorMeta): MachineRef | null {
+    if (meta.kind === 'wsl') {
+      const distro = String(meta.distro ?? '').trim()
+      if (!distro) return null
+      return this.machineById(wslMachineId(distro))
+    }
     const id = machineId(meta.host, meta.port, meta.username)
     const stored = this.registry.machines.find((m) => m.id === id)
     if (stored) return { source: 'registry', machine: stored }
@@ -193,6 +232,10 @@ export class RemoteWorld {
    * @returns the machine reference, or null.
    */
   machineById(id: string): MachineRef | null {
+    if (id.startsWith('wsl:')) {
+      const builtin = this.wslMachines.find((m) => m.id === id)
+      return builtin ? { source: 'config', machine: builtin } : null
+    }
     const stored = this.registry.machines.find((m) => m.id === id)
     return stored ? { source: 'registry', machine: stored } : null
   }
@@ -364,9 +407,12 @@ export class RemoteWorld {
     if (!this.config.auditLog) return
     try {
       mkdirSync(this.anchorRoot, { recursive: true })
+      const who = isWslMachine(ref.machine)
+        ? `wsl:${ref.machine.distro ?? ref.machine.name}`
+        : `${ref.machine.username || '?'}@${ref.machine.host}:${ref.machine.port}`
       const line = [
         new Date().toISOString(),
-        `${ref.machine.username || '?'}@${ref.machine.host}:${ref.machine.port}`,
+        who,
         String(command).replace(/\s+/g, ' ').slice(0, 400),
         code == null ? '-' : String(code),
       ].join(' | ') + '\n'
@@ -429,6 +475,11 @@ export interface AnchorRouteInfo {
  * @returns the user-facing error message.
  */
 export function unconfiguredMachineMessage(anchor: AnchorInfo): string {
+  if (anchor.meta.kind === 'wsl') {
+    const distro = anchor.meta.distro ?? '(unknown)'
+    return `the WSL distribution "${distro}" (machine ${wslMachineId(distro)}) behind remote workspace "${anchor.dir}" is no longer available`
+      + ' — enable WSL and make sure that distribution is installed, or delete the workspace directory'
+  }
   const who = `${anchor.meta.username || 'user'}@${anchor.meta.host}:${anchor.meta.port}`
   return `the machine ${who} behind remote workspace "${anchor.dir}" is no longer configured`
     + ` — re-add it in the remote development settings, or delete the workspace directory`

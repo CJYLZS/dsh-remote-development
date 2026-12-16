@@ -24,6 +24,7 @@ import type {} from '@deepseek-ai/dsh-agent'
 import type { SandboxMode } from '@deepseek-ai/dsh-sandbox'
 import { RemoteWorld } from './world.ts'
 import { remoteBasename } from './paths.ts'
+import { isWslMachine } from './registry.ts'
 import { toWslPath } from './wsl.ts'
 import type { WslRuntime } from './wsl.ts'
 
@@ -70,12 +71,26 @@ export function registerPrompt(
       if (!machine) {
         // The workspace outlived its machine: say so instead of staying
         // silent — the tools will refuse and the model should know why.
-        const who = `${anchor.meta.username || 'user'}@${anchor.meta.host}:${anchor.meta.port}`
+        const who = anchor.meta.kind === 'wsl'
+          ? `the WSL distribution "${anchor.meta.distro ?? '(unknown)'}"`
+          : `${anchor.meta.username || 'user'}@${anchor.meta.host}:${anchor.meta.port}`
         return [
           '## Remote workspace (unavailable)',
           `This session's workspace directory is a handle for a remote workspace on ${who}, but that machine is no longer configured.`,
           'File and shell tools refuse to act on it until the machine is re-added in the remote development settings, or the workspace directory is deleted.',
           'Tell the operator why operations fail instead of retrying them.',
+        ].join('\n')
+      }
+      if (isWslMachine(machine.machine)) {
+        const distro = machine.machine.distro ?? anchor.meta.distro ?? ''
+        const remotePath = local.route.remotePath
+        const name = remoteBasename(remotePath) || remotePath
+        return [
+          '## WSL workspace',
+          `This session's workspace is a native WSL directory in distro "${distro}": ${remotePath} ("${name}").`,
+          'All file tools (read/write/edit/ls/grep/glob), search tools, and bash run directly inside WSL.',
+          'Do not wrap commands in wsl.exe — call bash directly; the pwsh tool does not apply to this workspace.',
+          `File paths in tool calls are WSL paths under ${remotePath}; the local workspace directory on this machine is only a handle and does not mirror the WSL files.`,
         ].join('\n')
       }
       const who = `${machine.machine.username || 'user'}@${machine.machine.host}`

@@ -34,6 +34,7 @@ import type { ChildProcess } from 'node:child_process'
 import type {
   ShellExecution, ShellExecSpec, ShellProcessRead, ShellProcessStatus, ShellRunResult, ShellSandboxInfo,
 } from '@deepseek-ai/dsh-shell'
+import type { SandboxMode } from '@deepseek-ai/dsh-sandbox'
 import type { SubprocessOutputReader } from '@deepseek-ai/dsh-subprocess'
 import { deadline, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import { RetainedText } from './retained.ts'
@@ -410,6 +411,10 @@ export interface WslExecutionOptions {
   readonly spec: ShellExecSpec
   /** Retained characters per stream. */
   readonly maxChars: number
+  /** Sandbox mode reported as this run's fact (defaults to danger-full-access). */
+  readonly sandboxMode?: SandboxMode
+  /** Called once when the execution settles, with the exit code (or null). */
+  readonly onSettled?: (exitCode: number | null) => void
   /** Test seam: replaces the real `wsl.exe` spawn. */
   readonly spawnProcess?: (args: readonly string[], env: NodeJS.ProcessEnv) => ChildProcess
   /** Test seam: replaces the out-of-band process-group kill. */
@@ -457,7 +462,7 @@ export class WslExecution implements ShellExecution {
     this.stdout = new RetainedText(options.maxChars)
     this.stderr = new RetainedText(options.maxChars)
     this.stderrFilter = new NoiseFilter(text => this.stderr.append(text))
-    this.sandbox = { mode: 'danger-full-access', denied: false }
+    this.sandbox = { mode: options.sandboxMode ?? 'danger-full-access', denied: false }
     this.observed = {
       stdout: { readFrom: from => this.stdout.readFrom(from) },
       stderr: { readFrom: from => this.stderr.readFrom(from) },
@@ -557,6 +562,7 @@ export class WslExecution implements ShellExecution {
       this.cdFailure = `cannot use WSL working directory ${this.options.spec.workdir}: `
         + this.stderr.collected().text.replace(WSL_CD_FAIL_MARKER, '').trim()
     }
+    this.options.onSettled?.(this.exitCode)
     this.resolveDone()
   }
 

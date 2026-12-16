@@ -321,7 +321,7 @@ export function RemoteFlow(props: DirectoryFlowOwnerProps & FlowInjected): React
                     },
                   },
                     machines.map((m) => createElement('option', { key: m.id, value: m.id },
-                      `${m.name} (${m.username}@${m.host})`)),
+                      m.kind === 'wsl' ? `${m.name} (WSL)` : `${m.name} (${m.username}@${m.host})`)),
                   ),
                   createElement(Button, { size: 'sm', onClick: () => loadDir('~') }, t('picker.home')),
                   createElement(Button, { size: 'sm', onClick: () => loadDir(path) }, t('picker.refresh')),

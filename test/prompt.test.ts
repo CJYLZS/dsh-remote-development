@@ -243,3 +243,31 @@ test('without a WSL runtime the context stays empty even unconfined', () => {
     cleanup()
   }
 })
+
+test('a WSL anchor gets a dedicated WSL workspace section and no dynamic WSL shell context', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'rdv-prompt-wsl-'))
+  const world = new RemoteWorld(baseConfig(root), {
+    available: true, distros: ['Ubuntu'], defaultDistro: 'Ubuntu', reason: '',
+  })
+  try {
+    const machine = world.machineById('wsl:Ubuntu')!.machine
+    const anchorDir = world.createAnchor(machine, '/home/dev/app')
+    const capture = capturePrompt('workspace-write')
+    registerPrompt(capture.ctx, world, WSL, 'win32')
+
+    const section = capture.sections.find((entry) => entry.name === 'dsh-remote-development')
+    assert.ok(section)
+    const text = sectionText(section, anchorDir)
+    assert.match(text, /^## WSL workspace/)
+    assert.match(text, /Ubuntu/)
+    assert.match(text, /\/home\/dev\/app/)
+    assert.match(text, /bash/)
+    assert.match(text, /wsl\.exe/)
+    assert.match(text, /pwsh/)
+    assert.match(text, /file tools/i)
+    assert.equal(contextText(capture.contexts[0]!, anchorDir), '', 'the dynamic WSL shell context is for local Windows sessions only')
+  } finally {
+    world.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})

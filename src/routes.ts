@@ -6,22 +6,31 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { execFile } from 'node:child_process'
+import { mkdir } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import { RemoteWorld } from './world.ts'
 import type { MachineRef } from './world.ts'
+import { isWslMachine, wslMachineId } from './registry.ts'
 import type { Machine, MachineInput } from './registry.ts'
 import { normalizeRemotePath, remoteBasename, shortHash } from './paths.ts'
+import { wslChildEnv } from './wsl.ts'
 import type { WslRuntime } from './wsl.ts'
+import { listWslDir, resolveWslHostPath } from './wsl-io.ts'
+import type { WslIoOptions } from './wsl-io.ts'
 
 const ROUTE_PREFIX = '/dsh-remote-development'
 const BODY_LIMIT_BYTES = 256 * 1024
 
 /** One machine as the client may see it: credentials never leave the host. */
 function publicMachine(m: Machine): Record<string, unknown> {
+  const kind = isWslMachine(m) ? 'wsl' : 'ssh'
   return {
     id: m.id,
     name: m.name,
+    kind,
+    ...(kind === 'wsl' ? { distro: m.distro ?? m.name } : {}),
     host: m.host,
     port: m.port,
     username: m.username,
@@ -80,6 +89,66 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const text = JSON.stringify(body)
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(text) })
   res.end(text)
+}
+
+/** Injectable seams for WSL-backed routes (production uses wsl.exe + UNC). */
+export interface RouteWslSupport {
+  /** Resolve a distro's Linux `$HOME`; defaults to `wsl.exe`. */
+  home?: (distro: string) => Promise<string>
+  /** Whether a distro is currently available; defaults to the built-in list. */
+  available?: (distro: string) => Promise<boolean>
+  /** WSL IO path resolver / deadline overrides (tests run against temp dirs). */
+  io?: WslIoOptions
+}
+
+/** Run one short Linux command in a distro and return its stdout. */
+function runWslCapture(distro: string, script: string, timeoutMs: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'wsl.exe',
+      ['-d', distro, '-e', 'bash', '-c', script],
+      { timeout: timeoutMs, windowsHide: true, env: wslChildEnv(), encoding: 'utf8', maxBuffer: 64 * 1024 },
+      (error, stdout) => {
+        if (error) reject(error)
+        else resolve(String(stdout))
+      },
+    )
+  })
+}
+
+/** Resolve one distro's Linux home directory, falling back to `/`. */
+async function resolveWslHome(distro: string, support: RouteWslSupport): Promise<string> {
+  try {
+    const raw = support.home !== undefined
+      ? await support.home(distro)
+      : await runWslCapture(distro, 'printf %s "$HOME"', 8000)
+    const home = raw.trim()
+    return home.startsWith('/') ? normalizeRemotePath(home) : '/'
+  } catch {
+    return '/'
+  }
+}
+
+/** Whether a WSL distro is usable, preferring the world's built-in machines. */
+async function wslDistroAvailable(distro: string, world: RemoteWorld, wsl: WslRuntime | undefined, support: RouteWslSupport): Promise<boolean> {
+  if (support.available !== undefined) {
+    try {
+      return await support.available(distro)
+    } catch {
+      return false
+    }
+  }
+  if (wsl !== undefined && wsl.detection.distros.includes(distro)) return true
+  const ref = world.machineById(wslMachineId(distro))
+  return ref !== null && isWslMachine(ref.machine)
+}
+
+/** Sort picker rows directories-first, then by name. */
+function sortPickerEntries<T extends { name: string; dir: boolean }>(entries: T[]): T[] {
+  return entries.sort((left, right) => {
+    if (left.dir !== right.dir) return left.dir ? -1 : 1
+    return left.name < right.name ? -1 : left.name > right.name ? 1 : 0
+  })
 }
 
 /** One anchor with its machine join, as the tree marker consumes it. */
@@ -191,6 +260,8 @@ export function anchorStatusRows(world: RemoteWorld): AnchorStatusRow[] {
 export function machineFromBody(body: Record<string, unknown>): MachineInput {
   return {
     name: String(body.name ?? ''),
+    ...(body.kind === 'wsl' ? { kind: 'wsl' as const } : {}),
+    ...(typeof body.distro === 'string' && body.distro.trim() ? { distro: body.distro.trim() } : {}),
     host: String(body.host ?? ''),
     port: Number(body.port ?? 22),
     username: String(body.username ?? ''),
@@ -222,8 +293,15 @@ export function machineFromBody(body: Record<string, unknown>): MachineInput {
  * @param webServer - the running web server.
  * @param world - the remote world coordinator.
  * @param wsl - the resolved WSL runtime, reported by the diagnostics route.
+ * @param wslSupport - optional WSL test/execution seams.
  */
-export function registerRoutes(ctx: Context, webServer: WebServer, world: RemoteWorld, wsl?: WslRuntime): void {
+export function registerRoutes(
+  ctx: Context,
+  webServer: WebServer,
+  world: RemoteWorld,
+  wsl?: WslRuntime,
+  wslSupport: RouteWslSupport = {},
+): void {
 
   // Every remote operation names its machine explicitly — there is no
   // implicit default target. A missing or unknown machineId is an error,
@@ -261,9 +339,20 @@ export function registerRoutes(ctx: Context, webServer: WebServer, world: Remote
         if (req.method === 'POST') {
           const body = await readJsonBody(req)
           if (!body) return sendJson(res, 400, { ok: false, error: 'invalid JSON body' })
+          const id = String(body.id ?? '')
+          if (id.startsWith('wsl:') || body.kind === 'wsl') {
+            return sendJson(res, 400, {
+              ok: false,
+              error: `built-in WSL machines are discovered from the host and cannot be added or edited (${id || String(body.distro ?? '')})`,
+            })
+          }
           if (!String(body.host ?? '').trim()) return sendJson(res, 400, { ok: false, error: 'host is required' })
-          const machine = world.upsertMachine(machineFromBody(body))
-          return sendJson(res, 200, { ok: true, machine: publicMachine(machine) })
+          try {
+            const machine = world.upsertMachine(machineFromBody(body))
+            return sendJson(res, 200, { ok: true, machine: publicMachine(machine) })
+          } catch (err) {
+            return sendJson(res, 400, { ok: false, error: (err as Error).message })
+          }
         }
         return sendJson(res, 405, { ok: false, error: 'method not allowed' })
       },
@@ -276,6 +365,12 @@ export function registerRoutes(ctx: Context, webServer: WebServer, world: Remote
         const body = await readJsonBody(req)
         const id = String(body?.id ?? '')
         if (!id) return sendJson(res, 400, { ok: false, error: 'id is required' })
+        if (id.startsWith('wsl:')) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: `the WSL machine "${id}" is built-in and cannot be deleted`,
+          })
+        }
         return sendJson(res, 200, { ok: world.removeMachine(id) })
       },
     },
@@ -298,6 +393,18 @@ export function registerRoutes(ctx: Context, webServer: WebServer, world: Remote
         } else {
           return sendJson(res, 400, { ok: false, error: 'machineId is required' })
         }
+        if (isWslMachine(ref.machine)) {
+          const distro = ref.machine.distro ?? ref.machine.name
+          try {
+            const available = await wslDistroAvailable(distro, world, wsl, wslSupport)
+            if (!available) {
+              return sendJson(res, 200, { ok: false, error: `WSL distribution "${distro}" is not available` })
+            }
+            return sendJson(res, 200, { ok: true, platform: 'linux' })
+          } catch (err) {
+            return sendJson(res, 200, { ok: false, error: (err as Error).message })
+          }
+        }
         try {
           const pool = world.poolFor(ref)
           await pool.exec('echo dsh-remote-development-ok', { timeoutMs: Math.min(world.config.connectTimeoutMs + world.config.commandTimeoutMs, 30000) })
@@ -317,6 +424,26 @@ export function registerRoutes(ctx: Context, webServer: WebServer, world: Remote
         const ref = resolveRef(body)
         if (!ref) return sendJson(res, 400, { ok: false, error: refError(body) })
         try {
+          if (isWslMachine(ref.machine)) {
+            const distro = ref.machine.distro ?? ref.machine.name
+            const requested = String(body.path ?? '~').trim()
+            let dir: string
+            if (requested === '' || requested === '~') {
+              dir = normalizeRemotePath(await resolveWslHome(distro, wslSupport))
+            } else if (requested.startsWith('~/')) {
+              const home = await resolveWslHome(distro, wslSupport)
+              dir = normalizeRemotePath(`${home}${requested.slice(1)}`)
+            } else {
+              dir = normalizeRemotePath(requested)
+            }
+            const rows = await listWslDir(distro, dir, undefined, wslSupport.io)
+            const entries = sortPickerEntries(rows.map((row) => ({
+              name: row.name,
+              dir: row.type === 'directory',
+              path: dir === '/' ? `/${row.name}` : `${dir}/${row.name}`,
+            })))
+            return sendJson(res, 200, { ok: true, path: dir, entries })
+          }
           const path = normalizeRemotePath(String(body.path ?? '~'))
           const expanded = path === '~' || path.startsWith('~/')
             ? (await world.execOn(ref, 'echo $HOME', { timeoutMs: 8000 })).stdout.trim()
@@ -330,11 +457,11 @@ export function registerRoutes(ctx: Context, webServer: WebServer, world: Remote
           if (result.code !== 0) {
             return sendJson(res, 200, { ok: false, error: `cannot list ${dir}: ${result.stderr.trim() || `exit ${result.code}`}` })
           }
-          const entries = result.stdout.split('\n').filter(Boolean).map((line) => {
+          const entries = sortPickerEntries(result.stdout.split('\n').filter(Boolean).map((line) => {
             const isDir = line.endsWith('/')
             const name = isDir ? line.slice(0, -1) : line
             return { name, dir: isDir, path: dir === '/' ? `/${name}` : `${dir}/${name}` }
-          })
+          }))
           return sendJson(res, 200, { ok: true, path: dir, entries })
         } catch (err) {
           return sendJson(res, 200, { ok: false, error: (err as Error).message })
@@ -355,6 +482,11 @@ export function registerRoutes(ctx: Context, webServer: WebServer, world: Remote
         if (!name || name.includes('/')) return sendJson(res, 400, { ok: false, error: 'a single folder name is required' })
         const target = parent === '/' ? `/${name}` : `${parent}/${name}`
         try {
+          if (isWslMachine(ref.machine)) {
+            const distro = ref.machine.distro ?? ref.machine.name
+            await mkdir(resolveWslHostPath(distro, target, wslSupport.io), { recursive: true })
+            return sendJson(res, 200, { ok: true, path: target })
+          }
           const result = await world.execOn(ref, `mkdir ${JSON.stringify(target)}`, { timeoutMs: world.config.commandTimeoutMs })
           if (result.code !== 0) return sendJson(res, 200, { ok: false, error: result.stderr.trim() || `exit ${result.code}` })
           return sendJson(res, 200, { ok: true, path: target })

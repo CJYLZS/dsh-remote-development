@@ -46,7 +46,8 @@ import { RetainedText } from './retained.ts'
 import {
   SHELL_TOOL_ENV_KEY, WslExecution, WslNeedsFullAccessError, WslPathUnmappableError, composeWslScript, toWslPath, wslEnvironment,
 } from './wsl.ts'
-import type { WslRuntime } from './wsl.ts'
+import type { WslExecutionOptions, WslRuntime } from './wsl.ts'
+import { isWslMachine } from './registry.ts'
 
 /** Marker written by the cd guard so a failed cd is an infrastructure error. */
 const CD_FAIL_MARKER = '@@RDV_CD_FAIL@@'
@@ -97,12 +98,15 @@ export function rewriteAnchorSpellings(
  */
 export class RemoteShellBranch {
   private readonly world: RemoteWorld
+  private readonly wslSpawn: Pick<WslExecutionOptions, 'spawnProcess' | 'killProcess'>
 
   /**
    * @param world - the remote world coordinator.
+   * @param wslSpawn - test seam forwarded to WSL executions (spawn/kill).
    */
-  constructor(world: RemoteWorld) {
+  constructor(world: RemoteWorld, wslSpawn: Pick<WslExecutionOptions, 'spawnProcess' | 'killProcess'> = {}) {
     this.world = world
+    this.wslSpawn = wslSpawn
   }
 
   /**
@@ -145,6 +149,33 @@ export class RemoteShellBranch {
     route: { machine: MachineRef; remotePath: string },
     sandboxMode: SandboxMode | undefined,
   ): Promise<ShellExecution> {
+    const machine = route.machine.machine
+    if (isWslMachine(machine)) {
+      // WSL anchors are a remote execution world like SSH: the sandbox policy
+      // is reported as the requested mode, never enforced by the local runner.
+      const mode = spec.sandboxPolicy?.mode ?? sandboxMode ?? 'danger-full-access'
+      const env = wslEnvironment(spec)
+      const rewrittenEnv = env === undefined
+        ? undefined
+        : Object.fromEntries(
+            Object.entries(env).map(([key, value]) => [key, this.rewriteAnchorPaths(value, route.machine)]),
+          )
+      const script = composeWslScript(
+        route.remotePath,
+        this.rewriteAnchorPaths(spec.command, route.machine),
+        rewrittenEnv,
+      )
+      return new WslExecution({
+        distro: machine.distro ?? '',
+        script,
+        spec,
+        maxChars: this.world.config?.maxOutputChars ?? 200_000,
+        sandboxMode: mode,
+        ...(this.wslSpawn.spawnProcess === undefined ? {} : { spawnProcess: this.wslSpawn.spawnProcess }),
+        ...(this.wslSpawn.killProcess === undefined ? {} : { killProcess: this.wslSpawn.killProcess }),
+        onSettled: (exitCode) => { this.world.audit(route.machine, spec.command, exitCode) },
+      })
+    }
     const pool = this.world.poolFor(route.machine)
     if (await pool.detectPlatform() === 'windows') throw new UnsupportedRemoteError()
     const script = this.script(route, spec, [`printf '${PID_MARKER}%s\\n' "$$"`])

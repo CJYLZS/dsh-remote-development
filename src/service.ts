@@ -16,6 +16,7 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { AnchorInfo } from './anchors.ts'
 import { normalizeRemotePath } from './paths.ts'
+import { isWslMachine, wslMachineId } from './registry.ts'
 import type { Machine } from './registry.ts'
 import type { RemoteWorld } from './world.ts'
 
@@ -29,6 +30,9 @@ declare module '@deepseek-ai/cordis' {
 export interface RemoteMachineSummary {
   id: string
   name: string
+  kind: 'ssh' | 'wsl'
+  /** WSL distribution name when `kind === 'wsl'`. */
+  distro?: string
   host: string
   port: number
   username: string
@@ -39,6 +43,9 @@ export interface RemoteMachineSummary {
 /** One anchor, joined with the configured machine behind it when there is one. */
 export interface RemoteAnchorSummary {
   dir: string
+  kind: 'ssh' | 'wsl'
+  /** WSL distribution name when `kind === 'wsl'`. */
+  distro?: string
   host: string
   port: number
   username: string
@@ -64,9 +71,12 @@ export interface EnsureAnchorResult {
  * @returns the public summary.
  */
 export function summarizeMachine(machine: Machine): RemoteMachineSummary {
+  const kind = isWslMachine(machine) ? 'wsl' : 'ssh'
   return {
     id: machine.id,
     name: machine.name,
+    kind,
+    ...(kind === 'wsl' && machine.distro ? { distro: machine.distro } : {}),
     host: machine.host,
     port: machine.port,
     username: machine.username,
@@ -77,6 +87,7 @@ export function summarizeMachine(machine: Machine): RemoteMachineSummary {
 
 /** One machine named for an ambiguity error: its id and SSH coordinates. */
 function describeMachine(machine: Machine): string {
+  if (isWslMachine(machine)) return `${machine.id} (WSL distro ${machine.distro ?? machine.name})`
   return `${machine.id} (${machine.username}@${machine.host}:${machine.port})`
 }
 
@@ -99,22 +110,41 @@ function throwAmbiguous(query: string, matches: Machine[], what: string): never 
 
 /**
  * Resolve one machine query against the configured machines, in strict
- * precedence order: exact id, exact name (case-insensitive), exact
+ * precedence order: exact id (including `wsl:<distro>`), `wsl:default`, exact
+ * name (case-insensitive), bare `wsl` when no machine is named `wsl`, exact
  * `user@host:port`, exact `user@host`, then exact host. A step that matches
  * several machines is an ambiguity error rather than a guess, and only a
  * step with exactly one match (or the first step with any match) resolves.
  * @param machines - the configured machines.
  * @param query - the trimmed, non-empty query.
+ * @param defaultWslDistro - the distro `wsl:default` and `wsl` resolve to.
  * @returns the resolved machine.
  * @throws on an ambiguous or unknown query.
  */
-function resolveMachine(machines: Machine[], query: string): Machine {
+export function resolveMachine(machines: Machine[], query: string, defaultWslDistro = ''): Machine {
   const byId = machines.find((m) => m.id === query)
   if (byId) return byId
+
+  const defaultWsl = (): Machine | undefined => {
+    const distro = defaultWslDistro.trim()
+    if (!distro) return undefined
+    return machines.find((m) => isWslMachine(m) && m.id === wslMachineId(distro))
+  }
+
+  if (query === 'wsl:default') {
+    const wsl = defaultWsl()
+    if (wsl) return wsl
+    throw new Error(`unknown remote machine "${query}": no WSL distribution is configured or available`)
+  }
 
   const byName = machines.filter((m) => m.name.toLowerCase() === query.toLowerCase())
   if (byName.length === 1) return byName[0]!
   if (byName.length > 1) throwAmbiguous(query, byName, 'name')
+
+  if (query === 'wsl') {
+    const wsl = defaultWsl()
+    if (wsl) return wsl
+  }
 
   const byCoordinate = machines.find((m) => `${m.username}@${m.host}:${m.port}` === query)
   if (byCoordinate) return byCoordinate
@@ -142,8 +172,11 @@ function resolveMachine(machines: Machine[], query: string): Machine {
  */
 function summarizeAnchor(world: RemoteWorld, anchor: AnchorInfo, remotePath: string = anchor.remoteRoot): RemoteAnchorSummary {
   const machine = world.machineForAnchor(anchor)?.machine
+  const kind = anchor.meta.kind === 'wsl' ? 'wsl' : 'ssh'
   return {
     dir: anchor.dir,
+    kind,
+    ...(kind === 'wsl' && anchor.meta.distro ? { distro: anchor.meta.distro } : {}),
     host: anchor.meta.host,
     port: anchor.meta.port,
     username: anchor.meta.username,
@@ -204,7 +237,7 @@ export class RemoteDevelopmentService extends Service {
   ensureAnchor(machineQuery: string, remotePath: string): EnsureAnchorResult {
     const query = String(machineQuery ?? '').trim()
     if (!query) throw new Error('a remote machine query is required')
-    const machine = resolveMachine(this.world.listMachines(), query)
+    const machine = resolveMachine(this.world.listMachines(), query, this.world.defaultWslDistro)
 
     const trimmedPath = String(remotePath ?? '').trim()
     if (!trimmedPath.startsWith('/')) {

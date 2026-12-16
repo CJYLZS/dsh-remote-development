@@ -14,6 +14,10 @@ import type { ProxyConfig } from './config.ts'
 export interface Machine {
   id: string
   name: string
+  /** Machine kind; absent is treated as `'ssh'` for older `machines.json` files. */
+  kind?: 'ssh' | 'wsl'
+  /** WSL distribution name when `kind === 'wsl'`. */
+  distro?: string
   host: string
   port: number
   username: string
@@ -50,6 +54,24 @@ export function machineId(host: string, port: number, username: string): string 
 }
 
 /**
+ * Whether a machine record names a WSL distribution rather than an SSH host.
+ * @param m - any record carrying a machine kind (absent means SSH).
+ * @returns true only for the WSL kind.
+ */
+export function isWslMachine(m: Pick<Machine, 'kind'>): boolean {
+  return m.kind === 'wsl'
+}
+
+/**
+ * The stable machine id for one WSL distribution.
+ * @param distro - WSL distribution name.
+ * @returns the machine id (`wsl:<distro>`).
+ */
+export function wslMachineId(distro: string): string {
+  return `wsl:${distro}`
+}
+
+/**
  * Machine fields arriving from untrusted input. Secret fields (`password`,
  * `passphrase`, `proxy.password`) may be absent: on an update, absence keeps
  * the stored value — the public machine wire withholds secrets, so an edit
@@ -73,9 +95,11 @@ export function sanitizeMachine(raw: MachineInput): Machine {
   // named color may pass; anything else (semicolons, braces, spaces) is dropped
   // rather than escaped — the empty string simply means "theme default".
   const color = String(raw.color ?? '').trim()
+  const kind: Machine['kind'] = raw.kind === 'wsl' ? 'wsl' : 'ssh'
   const machine: Machine = {
     id: String(raw.id ?? '') || machineId(host, port, username),
     name: String(raw.name ?? '').trim() || host,
+    kind,
     host,
     port,
     username,
@@ -90,6 +114,8 @@ export function sanitizeMachine(raw: MachineInput): Machine {
     workspace: String(raw.workspace ?? '').trim(),
     color: /^(?:#[0-9a-fA-F]{3,8}|[a-zA-Z]+)$/.test(color) ? color : '',
   }
+  const distro = String(raw.distro ?? '').trim()
+  if (distro) machine.distro = distro
   if (raw.proxy && String(raw.proxy.host ?? '').trim()) {
     machine.proxy = {
       host: String(raw.proxy.host).trim(),

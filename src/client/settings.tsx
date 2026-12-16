@@ -189,12 +189,16 @@ export function MachinesSection(props: SettingsSectionOwnerProps & SettingsInjec
                   style: { width: 10, height: 10, borderRadius: 5, background: m.color, flex: 'none' },
                 }),
                 createElement('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, m.name),
+                m.kind === 'wsl' && createElement('span', { className: 'rdv-badge' }, 'WSL'),
               ),
-              createElement('div', { className: 'rdv-cardHost' }, `${m.username}@${m.host}:${m.port}`),
+              createElement('div', { className: 'rdv-cardHost' },
+                m.kind === 'wsl'
+                  ? `${t('settings.wslHost')} · ${m.distro ?? m.name}`
+                  : `${m.username}@${m.host}:${m.port}`),
             ),
             createElement('div', { className: 'rdv-cardActions' },
               createElement(Button, { size: 'sm', disabled: busy, onClick: () => test({ machineId: m.id }) }, t('settings.test')),
-              createElement(Button, {
+              m.kind !== 'wsl' && createElement(Button, {
                 size: 'sm',
                 disabled: busy,
                 onClick: () => setDraft({
@@ -214,7 +218,7 @@ export function MachinesSection(props: SettingsSectionOwnerProps & SettingsInjec
                   color: m.color,
                 }),
               }, t('settings.edit')),
-              createElement(Button, {
+              m.kind !== 'wsl' && createElement(Button, {
                 size: 'sm',
                 disabled: busy,
                 onClick: () => { setDeleteTarget(m); setDeleteError('') },

@@ -303,6 +303,8 @@ interface FakeHostOptions {
   readonly mode: SandboxMode
   /** Global tools the fake composition mounts. */
   readonly registered?: readonly string[]
+  /** Expose the per-scope native-presentation switch and record calls. */
+  readonly presentAs?: boolean
 }
 
 /** A stand-in host: agent registry, tools scope, policy service, event bus. */
@@ -311,6 +313,8 @@ interface FakeHost {
   readonly agent: Agent
   readonly session: FakeSession
   readonly warnings: string[]
+  /** Presentation modes requested through the scope, in call order. */
+  readonly presentations: string[]
   readonly restrictions: LiveRestriction[]
   /** The policy service's answer, changed to simulate a runtime switch. */
   mode: SandboxMode
@@ -348,6 +352,7 @@ function fakeHost(options: FakeHostOptions): FakeHost {
   const disposers: Array<() => void> = []
   const handlers = new Map<string, (payload: { readonly agent: Agent }) => void>()
   const warnings: string[] = []
+  const presentations: string[] = []
   const session: FakeSession = { id: 'session-a', header: { cwd: options.cwd ?? WINDOWS_CWD } }
   const state = { mode: options.mode }
 
@@ -366,6 +371,9 @@ function fakeHost(options: FakeHostOptions): FakeHost {
         restrictions.push(record)
         return () => { record.active = false }
       },
+      ...(options.presentAs === true
+        ? { presentAs: (mode: string) => { presentations.push(mode) } }
+        : {}),
     },
     on: (_name: string, listener: SessionListener): (() => void) => {
       scopeListeners.push(listener)
@@ -426,6 +434,7 @@ function fakeHost(options: FakeHostOptions): FakeHost {
     agent,
     session,
     warnings,
+    presentations,
     restrictions,
     get mode() { return state.mode },
     set mode(value: SandboxMode) { state.mode = value },
@@ -667,5 +676,30 @@ test('a composition without a bash tool is left alone', () => {
     assert.deepEqual(host.restrictions, [])
   } finally {
     cleanup()
+  }
+})
+
+test('a WSL anchor session is remote: pwsh hidden, bash kept, and run_code presentation applies', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'rdv-visibility-wsl-'))
+  const world = new RemoteWorld(baseConfig(root), WSL_DETECTION)
+  try {
+    const machine = world.machineById('wsl:Ubuntu')!.machine
+    const anchorDir = world.createAnchor(machine, '/home/dev/app')
+    assert.equal(world.classifyHostPath(anchorDir).kind, 'remote')
+
+    const registered = (name: string): boolean => ['bash', 'pwsh', 'persistent-pwsh'].includes(name)
+    assert.deepEqual(denyListFor(world, anchorDir, registered, 'win32'), ['pwsh'])
+    assert.equal(needsDynamicBashVisibility(world, WSL, 'win32', anchorDir), false)
+
+    const host = fakeHost({ cwd: anchorDir, mode: 'workspace-write', presentAs: true })
+    registerToolVisibility(host.ctx, world, WSL, 'win32')
+    assert.equal(host.visible('bash'), true, 'bash is the WSL workspace shell')
+    assert.equal(host.visible('pwsh'), false, 'pwsh has no place in a WSL workspace')
+    assert.deepEqual(activeRestrictions(host).map((record) => record.deny), [['pwsh']])
+    assert.equal(host.listenerCount, 0, 'a WSL anchor is remote, so visibility does not follow sandbox/mode')
+    assert.deepEqual(host.presentations, ['native'], 'a WSL anchor keeps the session callable under PTC mode')
+    assert.deepEqual(host.warnings, [])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

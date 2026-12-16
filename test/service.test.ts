@@ -93,6 +93,7 @@ const SECRET_MACHINE: MachineInput = {
 const ALPHA_SUMMARY: RemoteMachineSummary = {
   id: 'id-alpha',
   name: 'Alpha',
+  kind: 'ssh',
   host: 'alpha.example.com',
   port: 2222,
   username: 'dev',
@@ -319,6 +320,7 @@ test('anchorForPath maps the anchor root and child paths, and refuses local/meta
     const atRoot = h.service.anchorForPath(anchor.dir)
     assert.deepEqual(atRoot, {
       dir: anchor.dir,
+      kind: 'ssh',
       host: 'alpha.example.com',
       port: 22,
       username: 'dev',

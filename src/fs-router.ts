@@ -27,8 +27,13 @@ import { unconfiguredMachineMessage } from './world.ts'
 import { listRemoteDir, lstatPath, readRemoteBytes, readRemoteByteWindow, readRemoteText, statPath, streamRemoteText, editRemoteText, writeRemoteText } from './remote-io.ts'
 import { isDeadChannelError } from './pool.ts'
 import { relUnder } from './paths.ts'
+import { isWslMachine } from './registry.ts'
 import { toWindowsPath } from './wsl.ts'
 import type { WslRuntime } from './wsl.ts'
+import {
+  editWslText, listWslDir, lstatWslPath, readWslBytes, readWslByteRange, readWslText, statWslPath, streamWslText, writeWslText,
+} from './wsl-io.ts'
+import type { WslIoOptions } from './wsl-io.ts'
 
 /** targetKey namespace marker for remote targets (opaque to consumers). */
 const KEY_PREFIX = 'rdv:'
@@ -48,6 +53,7 @@ export class RoutingFileSystem extends SandboxedFileSystem {
   private readonly opTimeoutMs: number
   private readonly maxFileBytes: number
   private readonly wsl: WslRuntime | undefined
+  private readonly wslIo: WslIoOptions
   private readonly remoteLocks = new Map<string, Promise<unknown>>()
 
   /**
@@ -57,6 +63,7 @@ export class RoutingFileSystem extends SandboxedFileSystem {
    * @param maxFileBytes - remote read byte cap (0 = unbounded).
    * @param baseConfig - the inherited local backend's config (defaults) and
    *   the WSL runtime whose `/mnt/<drive>` spellings the local backend accepts.
+   * @param wslIo - optional WSL IO seam (path resolver / operation deadline).
    */
   constructor(
     ctx: Context,
@@ -64,12 +71,14 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     opTimeoutMs: number,
     maxFileBytes: number,
     baseConfig: RoutingFsConfig = { cwd: process.cwd() },
+    wslIo: WslIoOptions = {},
   ) {
     super(ctx, baseConfig)
     this.world = world
     this.opTimeoutMs = opTimeoutMs
     this.maxFileBytes = maxFileBytes
     this.wsl = baseConfig.wsl
+    this.wslIo = wslIo
   }
 
   /**
@@ -142,6 +151,14 @@ export class RoutingFileSystem extends SandboxedFileSystem {
    * @returns the typed filesystem error.
    */
   private static unconfiguredTarget(displayPath: string, machineId: string): FsError {
+    if (machineId.startsWith('wsl:')) {
+      const distro = machineId.slice('wsl:'.length) || '(unknown)'
+      return new FsError(
+        `the WSL distribution "${distro}" (machine ${machineId}) behind "${displayPath}" is no longer available`
+          + ' — enable WSL and make sure that distribution is installed, or delete the workspace directory',
+        'FS_IO_ERROR',
+      )
+    }
     const [host = '?', port = '?', username = '?'] = machineId.split('|')
     return new FsError(
       `the machine ${username}@${host}:${port} behind "${displayPath}" is no longer configured`
@@ -228,6 +245,9 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     if (remote === null) return super.stat(target, signal)
     const machine = this.world.machineById(remote.machineId)
     if (!machine) throw RoutingFileSystem.unconfiguredTarget(target.displayPath, remote.machineId)
+    if (isWslMachine(machine.machine)) {
+      return statWslPath(this.wslDistro(machine), remote.remotePath, signal, this.wslIo)
+    }
     return this.withSftp(machine, signal, (sftp) => statPath(sftp, remote.remotePath, signal, this.opTimeoutMs))
   }
 
@@ -235,6 +255,9 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     const aliased = this.aliasWslPath(p)
     const route = this.routeOf(aliased, opts?.cwd)
     if (!route) return super.lstat(aliased, opts, signal)
+    if (isWslMachine(route.machine.machine)) {
+      return lstatWslPath(this.wslDistro(route.machine), route.remotePath, signal, this.wslIo)
+    }
     return this.withSftp(route.machine, signal, (sftp) => lstatPath(sftp, route.remotePath, signal, this.opTimeoutMs))
   }
 
@@ -243,6 +266,9 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     if (remote === null) return super.readText(target, signal)
     const machine = this.world.machineById(remote.machineId)
     if (!machine) throw RoutingFileSystem.unconfiguredTarget(target.displayPath, remote.machineId)
+    if (isWslMachine(machine.machine)) {
+      return readWslText(this.wslDistro(machine), remote.remotePath, signal, this.maxFileBytes, this.wslIo)
+    }
     return this.withSftp(machine, signal, (sftp) => readRemoteText(sftp, remote.remotePath, signal, this.opTimeoutMs, this.maxFileBytes))
   }
 
@@ -251,6 +277,9 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     if (remote === null) return super.streamText(target, signal)
     const machine = this.world.machineById(remote.machineId)
     if (!machine) throw RoutingFileSystem.unconfiguredTarget(target.displayPath, remote.machineId)
+    if (isWslMachine(machine.machine)) {
+      return streamWslText(this.wslDistro(machine), remote.remotePath, signal, this.maxFileBytes, this.wslIo)
+    }
     return this.streamRemoteHealing(machine, remote.remotePath, signal)
   }
 
@@ -259,6 +288,9 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     if (remote === null) return super.readBytes(target, signal, maxBytes)
     const machine = this.world.machineById(remote.machineId)
     if (!machine) throw RoutingFileSystem.unconfiguredTarget(target.displayPath, remote.machineId)
+    if (isWslMachine(machine.machine)) {
+      return readWslBytes(this.wslDistro(machine), remote.remotePath, signal, maxBytes, this.wslIo)
+    }
     return this.withSftp(machine, signal, (sftp) => readRemoteBytes(sftp, remote.remotePath, signal, this.opTimeoutMs, maxBytes))
   }
 
@@ -267,6 +299,9 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     if (remote === null) return super.readByteRange(target, range, signal)
     const machine = this.world.machineById(remote.machineId)
     if (!machine) throw RoutingFileSystem.unconfiguredTarget(target.displayPath, remote.machineId)
+    if (isWslMachine(machine.machine)) {
+      return readWslByteRange(this.wslDistro(machine), remote.remotePath, range, signal, this.wslIo)
+    }
     return this.withSftp(machine, signal, (sftp) => readRemoteByteWindow(sftp, remote.remotePath, range, signal, this.opTimeoutMs))
   }
 
@@ -275,7 +310,9 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     if (remote === null) return super.listDir(target, signal)
     const machine = this.world.machineById(remote.machineId)
     if (!machine) throw RoutingFileSystem.unconfiguredTarget(target.displayPath, remote.machineId)
-    const entries = await this.withSftp(machine, signal, (sftp) => listRemoteDir(sftp, remote.remotePath, signal, this.opTimeoutMs))
+    const entries = isWslMachine(machine.machine)
+      ? await listWslDir(this.wslDistro(machine), remote.remotePath, signal, this.wslIo)
+      : await this.withSftp(machine, signal, (sftp) => listRemoteDir(sftp, remote.remotePath, signal, this.opTimeoutMs))
     return entries.map((e) => {
       const child = remote.remotePath.endsWith('/') ? remote.remotePath + e.name : remote.remotePath + '/' + e.name
       return {
@@ -335,8 +372,12 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     const machine = this.world.machineById(remote.machineId)
     if (!machine) throw RoutingFileSystem.unconfiguredTarget(target.displayPath, remote.machineId)
     this.checkRemoteMutation(remote.remotePath, target.displayPath, sandboxPolicy)
-    return this.lockRemote(target.targetKey as unknown as string, () =>
-      this.withSftp(machine, signal, (sftp) => writeRemoteText(sftp, remote.remotePath, content, expected, signal, this.opTimeoutMs)))
+    return this.lockRemote(target.targetKey as unknown as string, () => {
+      if (isWslMachine(machine.machine)) {
+        return writeWslText(this.wslDistro(machine), remote.remotePath, content, expected, signal, this.wslIo)
+      }
+      return this.withSftp(machine, signal, (sftp) => writeRemoteText(sftp, remote.remotePath, content, expected, signal, this.opTimeoutMs))
+    })
   }
 
   override async editText(
@@ -351,8 +392,17 @@ export class RoutingFileSystem extends SandboxedFileSystem {
     const machine = this.world.machineById(remote.machineId)
     if (!machine) throw RoutingFileSystem.unconfiguredTarget(target.displayPath, remote.machineId)
     this.checkRemoteMutation(remote.remotePath, target.displayPath, sandboxPolicy)
-    return this.lockRemote(target.targetKey as unknown as string, () =>
-      this.withSftp(machine, signal, (sftp) => editRemoteText(sftp, remote.remotePath, edit, expected, signal, this.opTimeoutMs)))
+    return this.lockRemote(target.targetKey as unknown as string, () => {
+      if (isWslMachine(machine.machine)) {
+        return editWslText(this.wslDistro(machine), remote.remotePath, edit, expected, signal, this.wslIo)
+      }
+      return this.withSftp(machine, signal, (sftp) => editRemoteText(sftp, remote.remotePath, edit, expected, signal, this.opTimeoutMs))
+    })
+  }
+
+  /** The distro a WSL machine acts in. */
+  private wslDistro(machine: MachineRef): string {
+    return machine.machine.distro ?? machine.machine.name
   }
 
   /**
