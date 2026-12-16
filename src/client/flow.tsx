@@ -6,9 +6,9 @@
  * @module dsh-remote-development/client/flow
  */
 
-import { createElement, useCallback, useEffect, useState } from 'react'
+import { createElement, Fragment, useCallback, useEffect, useState } from 'react'
 import type { ReactElement } from 'react'
-import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Input, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import type { DirectoryFlowOwnerProps } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { ClientMachine, PickerKind, RemoteEntry } from './api.ts'
@@ -173,8 +173,6 @@ export function RemoteFlow(props: DirectoryFlowOwnerProps & FlowInjected): React
     }
   }, [open, tab, localKind, localBooted, loadLocalDir])
 
-  if (!open) return createElement('div', { style: { display: 'contents' } })
-
   const chooseLocal = (): void => {
     void props.pickLocal().then((picked) => {
       if (picked) onPicked(picked)
@@ -229,15 +227,14 @@ export function RemoteFlow(props: DirectoryFlowOwnerProps & FlowInjected): React
     if (localPath) onPicked(localPath)
   }
 
-  return createElement('div', {
-    className: 'rdv-dialog',
-    role: 'dialog',
-    'aria-modal': true,
-    'aria-label': t('picker.title'),
-    onKeyDown: (e: React.KeyboardEvent) => { if (e.key === 'Escape') onCancel() },
-    onWheel: (e: React.WheelEvent) => { e.stopPropagation() },
+  return createElement(Modal, {
+    open,
+    headless: true,
+    onClose: onCancel,
+    title: t('picker.title'),
+    className: 'rdv-sheet',
   },
-    createElement('div', { className: 'rdv-sheet' },
+    open ? createElement(Fragment, null,
       createElement('div', { className: 'rdv-sheetHead' },
         createElement('div', { className: 'rdv-tabs', role: 'tablist' },
           createElement('button', {
@@ -387,6 +384,6 @@ export function RemoteFlow(props: DirectoryFlowOwnerProps & FlowInjected): React
           onClick: commitLocal,
         }, t('picker.localCommit')),
       ),
-    ),
+    ) : null,
   )
 }
