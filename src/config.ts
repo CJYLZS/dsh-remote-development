@@ -6,6 +6,8 @@
  */
 
 import z from '@deepseek-ai/schemastery'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 
 /** Jump-host (bastion) connection settings; an empty `host` disables it. */
 export interface ProxyConfig {
@@ -23,6 +25,16 @@ export interface WslConfig {
   enabled: boolean
   /** Distro to run in; empty picks WSL's default distro. */
   distro: string
+}
+
+/** Settings for the built-in loopback Remote Gateway. */
+export interface GatewayConfig {
+  /** Start the gateway at plugin load instead of waiting for `/remote-gateway on`. */
+  autoStart: boolean
+  /** Loopback port; `0` asks the OS for an ephemeral port. */
+  port: number
+  /** Discovery file path; empty resolves the default location. */
+  endpointFile: string
 }
 
 /** Validated plugin configuration (schemastery applied the defaults). */
@@ -47,6 +59,12 @@ export interface ResolvedConfig {
   anchorRoot: string
   remoteRipgrep: string
   wsl: WslConfig
+  /**
+   * Built-in local loopback Remote Gateway settings. Optional on the
+   * interface so hand-constructed test configs neither need it nor auto-start
+   * a real server.
+   */
+  gateway?: GatewayConfig
 }
 
 export const Config = z.object({
@@ -109,6 +127,56 @@ export const Config = z.object({
     enabled: z.boolean().default(true),
     distro: z.string().default(''),
   }),
+  /** Built-in loopback Remote Gateway (SSH and WSL targets, no anchors). */
+  gateway: z.object({
+    autoStart: z.boolean().default(true),
+    port: z.number().step(1).min(0).max(65535).default(0),
+    endpointFile: z.string().default(''),
+  }),
 })
 
 export type Config = ResolvedConfig
+
+/** Directory name of the default harness home, under the OS home. */
+const DSH_HOME_DIR_NAME = '.dsh'
+
+/** Directory under the harness home that holds the gateway discovery file. */
+const REMOTE_DIR_NAME = 'remote'
+
+/** Discovery file name inside the remote gateway directory. */
+const ENDPOINT_FILE_NAME = 'server.json'
+
+/**
+ * Resolve the discovery file a deployment gets when it names none.
+ *
+ * Order: `DSH_REMOTE_ENDPOINT`, then `$DSH_REMOTE_DIR/server.json`, then
+ * `$DSH_HOME/remote/server.json`, then `~/.dsh/remote/server.json`. A bare
+ * variable is used verbatim: this side never rewrites a path the other side
+ * composed.
+ * @param env - environment to read the variables from.
+ * @returns the default discovery file path.
+ */
+export function defaultGatewayEndpointFile(env: NodeJS.ProcessEnv = process.env): string {
+  const named = env.DSH_REMOTE_ENDPOINT?.trim()
+  if (named !== undefined && named !== '') return named
+  const remoteDir = env.DSH_REMOTE_DIR?.trim()
+  if (remoteDir !== undefined && remoteDir !== '') return join(remoteDir, ENDPOINT_FILE_NAME)
+  const configured = env.DSH_HOME?.trim()
+  const home = configured !== undefined && configured !== '' ? configured : join(homedir(), DSH_HOME_DIR_NAME)
+  return join(home, REMOTE_DIR_NAME, ENDPOINT_FILE_NAME)
+}
+
+/**
+ * Resolve the gateway discovery file: an explicit non-empty configured path
+ * wins, otherwise the default environment-derived location is used.
+ * @param gateway - resolved gateway config, when present.
+ * @param env - environment to read the default variables from.
+ * @returns the discovery file path.
+ */
+export function resolveGatewayEndpointFile(
+  gateway?: GatewayConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const named = gateway?.endpointFile.trim() ?? ''
+  return named === '' ? defaultGatewayEndpointFile(env) : named
+}

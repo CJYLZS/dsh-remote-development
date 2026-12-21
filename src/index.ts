@@ -34,23 +34,91 @@ import { SandboxBashExecutor } from '@deepseek-ai/dsh-bash-sandbox'
 import { SandboxPwshExecutor } from '@deepseek-ai/dsh-pwsh-sandbox'
 import type { Config as BashShellConfig } from '@deepseek-ai/dsh-bash-sandbox'
 import type { Config as PwshShellConfig } from '@deepseek-ai/dsh-pwsh-sandbox'
-import { Config } from './config.ts'
+import { resolveGatewayEndpointFile } from './config.ts'
 import type { ResolvedConfig } from './config.ts'
 import { RemoteWorld } from './world.ts'
 import { RoutingFileSystem } from './fs-router.ts'
 import { RoutingSubprocessRuntime } from './subprocess-router.ts'
-import { RoutingBashExecutor, RoutingPwshExecutor } from './shell-router.ts'
+import { RemoteShellBranch, RoutingBashExecutor, RoutingPwshExecutor } from './shell-router.ts'
 import { registerPrompt } from './prompt.ts'
 import { registerToolVisibility } from './tool-visibility.ts'
 import { registerRoutes } from './routes.ts'
 import { createWslRuntime, detectWsl, registerShellToolFact } from './wsl.ts'
 import type { ShellEnvTarget, WslRuntime } from './wsl.ts'
 import { RemoteDevelopmentService } from './service.ts'
+import { RemoteGatewayOps } from './gateway-ops.ts'
+import { GatewayHttpServer } from './gateway-server.ts'
+import { registerGatewayCommand } from './gateway-command.ts'
 
 export const name = 'dsh-remote-development'
 
 export { RemoteDevelopmentService }
 export type { EnsureAnchorResult, RemoteAnchorSummary, RemoteMachineSummary } from './service.ts'
+export { GatewayHttpServer, ENDPOINT_VERSION, DEFAULT_MAX_BODY_BYTES } from './gateway-server.ts'
+export type { GatewayEndpoint, GatewayHttpServerOptions, GatewayHttpStatus, GatewayLogger } from './gateway-server.ts'
+export {
+  DEFAULT_EXEC_TIMEOUT_MS,
+  DEFAULT_FS_READ_LINES,
+  DEFAULT_FS_READ_MAX_CHARS,
+  DEFAULT_FS_LIST_LIMIT,
+  DEFAULT_FS_SEARCH_MAX_RESULTS,
+  DEFAULT_FS_SEARCH_TIMEOUT_MS,
+  GatewayInputError,
+  MAX_EXEC_TIMEOUT_MS,
+  MAX_FS_READ_MAX_CHARS,
+  MAX_FS_LIST_LIMIT,
+  MAX_FS_SEARCH_MAX_RESULTS,
+  MAX_FS_SEARCH_TIMEOUT_MS,
+  MIN_EXEC_TIMEOUT_MS,
+  MIN_FS_READ_MAX_CHARS,
+  MIN_FS_SEARCH_TIMEOUT_MS,
+  RemoteGatewayOps,
+  buildCompactUnifiedDiff,
+  formatGatewayRemote,
+  normalizeGatewayText,
+  resolveRemoteTarget,
+  splitLines,
+} from './gateway-ops.ts'
+export type {
+  GatewayEditInput,
+  GatewayEditItem,
+  GatewayEditResult,
+  GatewayDownloadInput,
+  GatewayDownloadResult,
+  GatewayExecInput,
+  GatewayExecResult,
+  GatewayListEntry,
+  GatewayListInput,
+  GatewayListResult,
+  GatewayReadInput,
+  GatewayReadResult,
+  GatewayRemoteRef,
+  GatewayRemotesResult,
+  GatewaySearchInput,
+  GatewaySearchMatch,
+  GatewaySearchResult,
+  GatewayUploadInput,
+  GatewayUploadResult,
+  GatewayWriteInput,
+  GatewayWriteResult,
+  RemoteGatewayOpsDeps,
+  ResolvedGatewayTarget,
+} from './gateway-ops.ts'
+export {
+  MAX_GATEWAY_PORT,
+  REMOTE_GATEWAY_USAGE,
+  parseRemoteGatewayCommand,
+  registerGatewayCommand,
+  remoteGatewayCommand,
+  renderGatewayStatus,
+} from './gateway-command.ts'
+export type {
+  GatewayCommandDefinition,
+  GatewayCommandInvocationLike,
+  GatewayCommandResultLike,
+  GatewayCommandsRegistry,
+  RemoteGatewayCommand,
+} from './gateway-command.ts'
 
 /**
  * Service dependencies, declared at module level because this is a namespace
@@ -71,7 +139,8 @@ export type { EnsureAnchorResult, RemoteAnchorSummary, RemoteMachineSummary } fr
  */
 export const inject = ['systemPrompt', 'sandboxPolicy', 'sandbox', 'agents']
 
-export { Config }
+export { Config, defaultGatewayEndpointFile, resolveGatewayEndpointFile } from './config.ts'
+export type { GatewayConfig, ResolvedConfig, WslConfig, ProxyConfig } from './config.ts'
 
 /** Local-backend defaults used when constructing the routing providers by hand. */
 const LOCAL_FS_DIFF_BASIS_MAX_BYTES = 10 * 1024 * 1024
@@ -152,13 +221,18 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
   // inject declaration.
   new RemoteDevelopmentService(ctx, world)
 
+  let fsRouter!: RoutingFileSystem
+  let shellBranch!: RemoteShellBranch
   try {
-    new RoutingFileSystem(ctx, world, config.commandTimeoutMs, config.maxFileBytes, {
+    fsRouter = new RoutingFileSystem(ctx, world, config.commandTimeoutMs, config.maxFileBytes, {
       cwd: process.cwd(),
       diffBasisMaxBytes: LOCAL_FS_DIFF_BASIS_MAX_BYTES,
       ...(wsl === undefined ? {} : { wsl }),
     })
     new RoutingSubprocessRuntime(ctx, world)
+    // One shared remote shell branch feeds both the routing executor and the
+    // built-in gateway, so both go through the same SSH/WSL execution seam.
+    shellBranch = new RemoteShellBranch(world)
 
     // The routing executor is chosen by the HOST platform because only the
     // local fallback is platform-bound: a Windows host has no local bash, so it
@@ -183,10 +257,10 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
     }
     if (process.platform === 'win32') {
       const resolved = SandboxPwshExecutor.Config(shellBudgets)
-      new RoutingPwshExecutor(ctx, resolved as unknown as PwshShellConfig, world, wsl)
+      new RoutingPwshExecutor(ctx, resolved as unknown as PwshShellConfig, world, wsl, shellBranch)
     } else {
       const resolved = SandboxBashExecutor.Config(shellBudgets)
-      new RoutingBashExecutor(ctx, resolved as unknown as BashShellConfig, world)
+      new RoutingBashExecutor(ctx, resolved as unknown as BashShellConfig, world, shellBranch)
     }
   } catch (err) {
     if (err instanceof Error && DUPLICATE_CORE_SERVICE_RE.test(err.message)) {
@@ -194,6 +268,26 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
     }
     throw err
   }
+
+  // Built-in local loopback Remote Gateway: explicit SSH/WSL targets only,
+  // no anchors. Optional in config so hand-constructed test configs stay inert.
+  const gatewayOps = new RemoteGatewayOps({ world, fs: fsRouter, shell: shellBranch })
+  const gateway = new GatewayHttpServer({
+    ops: gatewayOps,
+    endpointFile: () => resolveGatewayEndpointFile(config.gateway),
+    logger: { warn: (message: string): void => { ctx.logger.warn(message) } },
+  })
+  ctx.effect(() => () => { void gateway.stop() }, 'dsh-remote-development.gateway')
+  if (config.gateway?.autoStart === true) {
+    void gateway.start(config.gateway.port).catch((error: unknown) => {
+      ctx.logger.warn(
+        `dsh-remote-development: cannot start the Remote Gateway at load: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    })
+  }
+  ctx.inject(['commands'], (serviceCtx) => {
+    registerGatewayCommand(serviceCtx, gateway, () => config.gateway)
+  })
 
   registerPrompt(ctx, world, wsl)
   registerToolVisibility(ctx, world, wsl)

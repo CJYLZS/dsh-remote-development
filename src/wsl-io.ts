@@ -13,6 +13,8 @@
 
 import { createReadStream } from 'node:fs'
 import type { Stats } from 'node:fs'
+import type { FileHandle } from 'node:fs/promises'
+import type { Readable } from 'node:stream'
 import { lstat, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { FsError, FsVersion } from '@deepseek-ai/dsh-fs'
@@ -415,6 +417,141 @@ async function publishHostFile(host: string, bytes: Uint8Array, signal: AbortSig
     await runFs('rename', signal, opts.timeoutMs, () => rename(tmp, host))
   } catch (err) {
     try { await unlink(tmp) } catch { /* best-effort temp cleanup */ }
+    throw err
+  }
+}
+
+/**
+ * Open a WSL file as a streaming binary read. The path is stat-checked first
+ * so missing files, non-regular files, and over-cap files refuse before any
+ * bytes flow; aborting the signal destroys the underlying stream.
+ * @param distro - WSL distribution name.
+ * @param p - Linux file path.
+ * @param signal - abort hook.
+ * @param maxBytes - inclusive cap (0 = unbounded).
+ * @param opts - path resolver / deadline overrides.
+ * @returns the byte stream, size, and version.
+ */
+export async function openWslReadStream(
+  distro: string,
+  p: string,
+  signal: AbortSignal | undefined,
+  maxBytes: number,
+  opts: WslIoOptions = {},
+): Promise<{ stream: Readable; size?: number; version?: FsVersion }> {
+  const existing = await statWslPath(distro, p, signal, opts)
+  if (!existing) throw new FsError(`"${p}" was not found`, 'FS_NOT_FOUND')
+  if (existing.type !== 'file') throw new FsError(`"${p}" is not a regular file`, 'FS_NOT_REGULAR_FILE')
+  if (maxBytes > 0 && existing.size !== undefined && existing.size > maxBytes) {
+    throw new FsError(`"${p}" is ${String(existing.size)} bytes, above the ${String(maxBytes)}-byte read cap`, 'FS_TOO_LARGE')
+  }
+  if (signal?.aborted) throw new FsError('wsl file read aborted', 'FS_ABORTED')
+  const host = hostPathFor(opts, distro, p)
+  const stream = createReadStream(host)
+  const offAbort = attachAbort(signal, () => {
+    stream.destroy(new FsError('wsl file read aborted', 'FS_ABORTED'))
+  })
+  stream.once('close', offAbort)
+  return {
+    stream,
+    ...(existing.size === undefined ? {} : { size: existing.size }),
+    ...(existing.version === undefined ? {} : { version: existing.version }),
+  }
+}
+
+/**
+ * Stream bytes into a WSL file atomically: write chunks into a sibling temp
+ * file, enforcing the byte cap and abort signal as they arrive, then rename
+ * over the target. Any failure closes the handle and removes the temp file.
+ * @param distro - WSL distribution name.
+ * @param p - Linux file path.
+ * @param source - byte chunks to write.
+ * @param opts - guards, parent-directory behavior, cap, abort hook, and resolver.
+ * @returns operation, bytes written, and the produced version.
+ */
+export async function writeWslBytesStream(
+  distro: string,
+  p: string,
+  source: AsyncIterable<Uint8Array>,
+  opts: {
+    intent?: FsWriteIntent
+    mkdirp?: boolean
+    maxBytes?: number
+    signal?: AbortSignal
+    wslIo?: WslIoOptions
+  } = {},
+): Promise<{ operation: 'create' | 'update'; bytes: number; version: FsVersion }> {
+  const wslIo = opts.wslIo ?? {}
+  const signal = opts.signal
+  const maxBytes = opts.maxBytes ?? 0
+  const existing = await statWslPath(distro, p, signal, wslIo)
+  if (opts.intent?.kind === 'createIfAbsent' && existing) {
+    throw new FsError(`"${p}" already exists (createIfAbsent)`, 'FS_NOT_OBSERVED')
+  }
+  if (opts.intent?.kind === 'replaceIfVersion' && existing?.version !== opts.intent.version) {
+    throw new FsError(`"${p}" changed since it was observed (stale version)`, 'FS_STALE_VERSION')
+  }
+  if (existing && existing.type !== 'file') {
+    throw new FsError(`cannot write "${p}": not a regular file`, 'FS_NOT_REGULAR_FILE')
+  }
+  if (signal?.aborted) throw new FsError('wsl file write aborted', 'FS_ABORTED')
+
+  const host = hostPathFor(wslIo, distro, p)
+  const parent = path.dirname(host)
+  if (opts.mkdirp !== false) {
+    await runFs('mkdir', signal, wslIo.timeoutMs, () => mkdir(parent, { recursive: true }))
+  } else {
+    const parentStats = await runFs('stat', signal, wslIo.timeoutMs, () => stat(parent))
+    if (!parentStats.isDirectory()) {
+      throw new FsError(`parent "${parent}" is not a directory`, 'FS_NOT_DIRECTORY')
+    }
+  }
+
+  const tmp = `${host}.dsh-rdv-tmp-${Math.random().toString(36).slice(2, 10)}`
+  let handle: FileHandle | undefined
+  let closed = false
+  const closeHandle = async (): Promise<void> => {
+    if (closed) return
+    closed = true
+    try {
+      await handle?.close()
+    } catch {
+      // Already closed or never opened.
+    }
+  }
+  let bytes = 0
+  try {
+    handle = await runFs('open', signal, wslIo.timeoutMs, () => open(tmp, 'w'))
+    for await (const chunk of source) {
+      if (signal?.aborted) throw new FsError('wsl file write aborted', 'FS_ABORTED')
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      bytes += buf.length
+      if (maxBytes > 0 && bytes > maxBytes) {
+        throw new FsError(`payload exceeds maxFileBytes (${String(maxBytes)} bytes)`, 'FS_TOO_LARGE')
+      }
+      let offset = 0
+      while (offset < buf.length) {
+        const written = await runFs(
+          'write',
+          signal,
+          wslIo.timeoutMs,
+          () => handle!.write(buf, offset, buf.length - offset),
+        )
+        if (written.bytesWritten <= 0) throw new FsError('wsl file write made no progress', 'FS_IO_ERROR')
+        offset += written.bytesWritten
+      }
+    }
+    await closeHandle()
+    await runFs('rename', signal, wslIo.timeoutMs, () => rename(tmp, host))
+    const stats = await runFs('stat', signal, wslIo.timeoutMs, () => stat(host))
+    return { operation: existing ? 'update' : 'create', bytes, version: versionOf(stats) }
+  } catch (err) {
+    await closeHandle()
+    try {
+      await unlink(tmp)
+    } catch {
+      // Best-effort temp cleanup.
+    }
     throw err
   }
 }

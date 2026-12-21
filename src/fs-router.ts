@@ -13,6 +13,7 @@
 
 import { realpathSync } from 'node:fs'
 import path from 'node:path'
+import type { Readable } from 'node:stream'
 import { Context } from '@deepseek-ai/cordis'
 import { FsError, FsTargetKey } from '@deepseek-ai/dsh-fs'
 import type { FsDirEntry, FsEditOutcome, FsEditRequest, FsInfo, FsPathInfo, FsTarget, FsVersion, FsWriteIntent, FsWriteOutcome } from '@deepseek-ai/dsh-fs'
@@ -24,14 +25,18 @@ import type { SFTPWrapper } from 'ssh2'
 import { RemoteWorld } from './world.ts'
 import type { MachineRef } from './world.ts'
 import { unconfiguredMachineMessage } from './world.ts'
-import { listRemoteDir, lstatPath, readRemoteBytes, readRemoteByteWindow, readRemoteText, statPath, streamRemoteText, editRemoteText, writeRemoteText } from './remote-io.ts'
+import {
+  editRemoteText, listRemoteDir, lstatPath, openRemoteReadStream, readRemoteBytes, readRemoteByteWindow,
+  readRemoteText, statPath, streamRemoteText, writeRemoteBytesStream, writeRemoteText,
+} from './remote-io.ts'
 import { isDeadChannelError } from './pool.ts'
 import { relUnder } from './paths.ts'
 import { isWslMachine } from './registry.ts'
 import { toWindowsPath } from './wsl.ts'
 import type { WslRuntime } from './wsl.ts'
 import {
-  editWslText, listWslDir, lstatWslPath, readWslBytes, readWslByteRange, readWslText, statWslPath, streamWslText, writeWslText,
+  editWslText, listWslDir, lstatWslPath, openWslReadStream, readWslBytes, readWslByteRange, readWslText, statWslPath,
+  streamWslText, writeWslBytesStream, writeWslText,
 } from './wsl-io.ts'
 import type { WslIoOptions } from './wsl-io.ts'
 
@@ -323,6 +328,184 @@ export class RoutingFileSystem extends SandboxedFileSystem {
         ...e.size !== undefined ? { size: e.size } : {},
       }
     })
+  }
+
+  // ── direct-remote helpers (local gateway; no anchor coordinate involved) ──
+
+  /**
+   * Stat one explicit `(machineId, remotePath)` target directly. The local
+   * gateway addresses machines and absolute remote paths without any local
+   * anchor directory, so this bypasses anchor resolution entirely.
+   * @param machineId - stable machine id (including `wsl:<distro>`).
+   * @param remotePath - absolute remote POSIX path.
+   * @param signal - per-call abort signal.
+   * @returns metadata, or undefined when absent.
+   */
+  async statRemote(machineId: string, remotePath: string, signal?: AbortSignal): Promise<FsInfo | undefined> {
+    const machine = this.machineForDirectRemote(machineId)
+    if (isWslMachine(machine.machine)) {
+      return statWslPath(this.wslDistro(machine), remotePath, signal, this.wslIo)
+    }
+    return this.withSftp(machine, signal, (sftp) => statPath(sftp, remotePath, signal, this.opTimeoutMs))
+  }
+
+  /**
+   * Read one explicit remote text file directly (channel healing and WSL
+   * dispatch shared with the anchor-routed reads).
+   * @param machineId - stable machine id.
+   * @param remotePath - absolute remote POSIX path.
+   * @param signal - per-call abort signal.
+   * @returns the decoded UTF-8 text.
+   */
+  async readTextRemote(machineId: string, remotePath: string, signal?: AbortSignal): Promise<string> {
+    const machine = this.machineForDirectRemote(machineId)
+    if (isWslMachine(machine.machine)) {
+      return readWslText(this.wslDistro(machine), remotePath, signal, this.maxFileBytes, this.wslIo)
+    }
+    return this.withSftp(machine, signal, (sftp) => readRemoteText(sftp, remotePath, signal, this.opTimeoutMs, this.maxFileBytes))
+  }
+
+  /**
+   * Apply one literal edit to an explicit remote file with per-file lock
+   * serialization and an optional optimistic version guard. The gateway owns
+   * the `danger-full-access` trust decision for its direct remote targets.
+   * @param machineId - stable machine id.
+   * @param remotePath - absolute remote POSIX path.
+   * @param edit - literal replacement request.
+   * @param expected - optional version guard.
+   * @param signal - per-call abort signal.
+   * @returns before/after basis and the produced version.
+   */
+  async editTextRemote(
+    machineId: string,
+    remotePath: string,
+    edit: FsEditRequest,
+    expected?: { version: FsVersion },
+    signal?: AbortSignal,
+  ): Promise<FsEditOutcome> {
+    const machine = this.machineForDirectRemote(machineId)
+    const lockKey = RoutingFileSystem.keyOf(machineId, remotePath) as unknown as string
+    return this.lockRemote(lockKey, () => {
+      if (isWslMachine(machine.machine)) {
+        return editWslText(this.wslDistro(machine), remotePath, edit, expected, signal, this.wslIo)
+      }
+      return this.withSftp(machine, signal, (sftp) => editRemoteText(sftp, remotePath, edit, expected, signal, this.opTimeoutMs))
+    })
+  }
+
+  /**
+   * Write one explicit remote text file with per-file lock serialization and
+   * an optional optimistic write intent (the gateway's direct remote path).
+   * @param machineId - stable machine id.
+   * @param remotePath - absolute remote POSIX path.
+   * @param content - full UTF-8 content.
+   * @param expected - optional create-if-absent / replace-if-version guard.
+   * @param signal - per-call abort signal.
+   * @returns operation, version, and before/after basis.
+   */
+  async writeTextRemote(
+    machineId: string,
+    remotePath: string,
+    content: string,
+    expected?: FsWriteIntent,
+    signal?: AbortSignal,
+  ): Promise<FsWriteOutcome> {
+    const machine = this.machineForDirectRemote(machineId)
+    const lockKey = RoutingFileSystem.keyOf(machineId, remotePath) as unknown as string
+    return this.lockRemote(lockKey, () => {
+      if (isWslMachine(machine.machine)) {
+        return writeWslText(this.wslDistro(machine), remotePath, content, expected, signal, this.wslIo)
+      }
+      return this.withSftp(machine, signal, (sftp) => writeRemoteText(sftp, remotePath, content, expected, signal, this.opTimeoutMs))
+    })
+  }
+
+  /**
+   * List one explicit remote directory directly (no anchor coordinate).
+   * @param machineId - stable machine id (including `wsl:<distro>`).
+   * @param remotePath - absolute remote directory path.
+   * @param signal - per-call abort signal.
+   * @returns name/type/size/version rows in wire order (caller sorts).
+   */
+  async listDirRemote(
+    machineId: string,
+    remotePath: string,
+    signal?: AbortSignal,
+  ): Promise<{ name: string; type: FsInfo['type']; size?: number; version?: FsVersion }[]> {
+    const machine = this.machineForDirectRemote(machineId)
+    if (isWslMachine(machine.machine)) {
+      return listWslDir(this.wslDistro(machine), remotePath, signal, this.wslIo)
+    }
+    return this.withSftp(machine, signal, (sftp) => listRemoteDir(sftp, remotePath, signal, this.opTimeoutMs))
+  }
+
+  /**
+   * Open one explicit remote file as a streaming binary read directly.
+   * @param machineId - stable machine id.
+   * @param remotePath - absolute remote file path.
+   * @param signal - per-call abort signal.
+   * @returns the byte stream plus size and version when known.
+   */
+  async openReadStreamRemote(
+    machineId: string,
+    remotePath: string,
+    signal?: AbortSignal,
+  ): Promise<{ stream: Readable; size?: number; version?: FsVersion }> {
+    const machine = this.machineForDirectRemote(machineId)
+    if (isWslMachine(machine.machine)) {
+      return openWslReadStream(this.wslDistro(machine), remotePath, signal, this.maxFileBytes, this.wslIo)
+    }
+    return this.withSftp(machine, signal, (sftp) => openRemoteReadStream(sftp, remotePath, signal, this.opTimeoutMs, this.maxFileBytes))
+  }
+
+  /**
+   * Stream bytes into one explicit remote file with per-file lock serialization.
+   * The default byte cap is the router's `maxFileBytes`.
+   * @param machineId - stable machine id.
+   * @param remotePath - absolute remote file path.
+   * @param source - byte chunks to write.
+   * @param opts - guards, parent-directory behavior, cap, and abort signal.
+   * @returns operation, bytes written, and the produced version.
+   */
+  async writeBytesStreamRemote(
+    machineId: string,
+    remotePath: string,
+    source: AsyncIterable<Uint8Array>,
+    opts: {
+      intent?: FsWriteIntent
+      mkdirp?: boolean
+      maxBytes?: number
+      signal?: AbortSignal
+    } = {},
+  ): Promise<{ operation: 'create' | 'update'; bytes: number; version: FsVersion }> {
+    const machine = this.machineForDirectRemote(machineId)
+    const lockKey = RoutingFileSystem.keyOf(machineId, remotePath) as unknown as string
+    const maxBytes = opts.maxBytes ?? this.maxFileBytes
+    return this.lockRemote(lockKey, () => {
+      if (isWslMachine(machine.machine)) {
+        return writeWslBytesStream(this.wslDistro(machine), remotePath, source, {
+          ...(opts.intent === undefined ? {} : { intent: opts.intent }),
+          ...(opts.mkdirp === undefined ? {} : { mkdirp: opts.mkdirp }),
+          maxBytes,
+          ...(opts.signal === undefined ? {} : { signal: opts.signal }),
+          wslIo: this.wslIo,
+        })
+      }
+      return this.withSftp(machine, opts.signal, (sftp) => writeRemoteBytesStream(sftp, remotePath, source, {
+        ...(opts.intent === undefined ? {} : { intent: opts.intent }),
+        ...(opts.mkdirp === undefined ? {} : { mkdirp: opts.mkdirp }),
+        maxBytes,
+        ...(opts.signal === undefined ? {} : { signal: opts.signal }),
+        timeoutMs: this.opTimeoutMs,
+      }))
+    })
+  }
+
+  /** Resolve one machine id for a direct remote operation. */
+  private machineForDirectRemote(machineId: string): MachineRef {
+    const machine = this.world.machineById(machineId)
+    if (!machine) throw new FsError(`unknown remote machine "${machineId}"`, 'FS_IO_ERROR')
+    return machine
   }
 
   /**

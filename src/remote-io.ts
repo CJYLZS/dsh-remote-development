@@ -10,6 +10,9 @@
  */
 
 import type { FileEntryWithStats, SFTPWrapper, Stats } from 'ssh2'
+import { Readable } from 'node:stream'
+import type { Writable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { FsError, FsVersion } from '@deepseek-ai/dsh-fs'
 import type { FsEditRequest, FsInfo, FsPathInfo, FsWriteIntent } from '@deepseek-ai/dsh-fs'
 import { remoteDirname } from './paths.ts'
@@ -359,6 +362,143 @@ export async function publishRemoteFile(sftp: SFTPWrapper, p: string, bytes: Uin
       } catch { /* best-effort temp cleanup */ }
       throw retryErr
     }
+  }
+}
+
+/**
+ * Open a remote file as a streaming binary read. The target is stat-checked
+ * first so missing files, non-regular files, and over-cap files refuse before
+ * any bytes flow; aborting the signal destroys the underlying stream.
+ * @param sftp - the SFTP channel.
+ * @param p - remote path.
+ * @param signal - abort hook.
+ * @param timeoutMs - deadline for the initial stat.
+ * @param maxBytes - inclusive cap (0 = unbounded).
+ * @returns the byte stream, size, and version when known.
+ */
+export async function openRemoteReadStream(
+  sftp: SFTPWrapper,
+  p: string,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+  maxBytes: number,
+): Promise<{ stream: Readable; size?: number; version?: FsVersion }> {
+  const info = await statPath(sftp, p, signal, timeoutMs)
+  if (!info) throw new FsError(`"${p}" was not found`, 'FS_NOT_FOUND')
+  if (info.type !== 'file') throw new FsError(`"${p}" is not a regular file`, 'FS_NOT_REGULAR_FILE')
+  if (maxBytes > 0 && info.size !== undefined && info.size > maxBytes) {
+    throw new FsError(`"${p}" is ${String(info.size)} bytes, above the ${String(maxBytes)}-byte read cap`, 'FS_TOO_LARGE')
+  }
+  if (signal?.aborted) throw new FsError('remote file read aborted', 'FS_ABORTED')
+  const stream = sftp.createReadStream(p) as unknown as Readable
+  const offAbort = attachAbort(signal, () => {
+    stream.destroy(new FsError('remote file read aborted', 'FS_ABORTED'))
+  })
+  stream.once('close', offAbort)
+  return {
+    stream,
+    ...(info.size === undefined ? {} : { size: info.size }),
+    ...(info.version === undefined ? {} : { version: info.version }),
+  }
+}
+
+/** Best-effort removal of a sibling upload temp file, independent of the caller's abort signal. */
+async function removeRemoteTemp(sftp: SFTPWrapper, tmp: string, timeoutMs: number): Promise<void> {
+  try {
+    await sftpCall('unlink', undefined, timeoutMs, (cb) => sftp.unlink(tmp, cb as never))
+  } catch {
+    // The temp may already be gone (renamed or never created).
+  }
+}
+
+/**
+ * Stream bytes into a remote file atomically: write chunks into a sibling temp
+ * file, enforcing the byte cap and abort signal as they arrive, then rename
+ * over the target. Any failure removes the temp file.
+ * @param sftp - the SFTP channel.
+ * @param p - remote target path.
+ * @param source - byte chunks to write.
+ * @param opts - guards, parent-directory behavior, cap, abort hook, and deadline.
+ * @returns operation, bytes written, and the produced version.
+ */
+export async function writeRemoteBytesStream(
+  sftp: SFTPWrapper,
+  p: string,
+  source: AsyncIterable<Uint8Array>,
+  opts: {
+    intent?: FsWriteIntent
+    mkdirp?: boolean
+    maxBytes?: number
+    signal?: AbortSignal
+    timeoutMs: number
+  },
+): Promise<{ operation: 'create' | 'update'; bytes: number; version: FsVersion }> {
+  const { intent, signal, timeoutMs } = opts
+  const maxBytes = opts.maxBytes ?? 0
+  const existing = await statPath(sftp, p, signal, timeoutMs)
+  if (intent?.kind === 'createIfAbsent' && existing) {
+    throw new FsError(`"${p}" already exists (createIfAbsent)`, 'FS_NOT_OBSERVED')
+  }
+  if (intent?.kind === 'replaceIfVersion' && existing?.version !== intent.version) {
+    throw new FsError(`"${p}" changed since it was observed (stale version)`, 'FS_STALE_VERSION')
+  }
+  if (existing && existing.type !== 'file') {
+    throw new FsError(`cannot write "${p}": not a regular file`, 'FS_NOT_REGULAR_FILE')
+  }
+  if (signal?.aborted) throw new FsError('remote file write aborted', 'FS_ABORTED')
+
+  const dir = remoteDirname(p)
+  if (opts.mkdirp !== false) {
+    if (dir && dir !== '.' && dir !== '/') await ensureRemoteDirs(sftp, dir, signal, timeoutMs)
+  } else if (dir && dir !== '.' && dir !== '/') {
+    const parent = await statPath(sftp, dir, signal, timeoutMs)
+    if (!parent) throw new FsError(`parent directory "${dir}" was not found`, 'FS_NOT_FOUND')
+    if (parent.type !== 'directory') throw new FsError(`"${dir}" is not a directory`, 'FS_NOT_DIRECTORY')
+  }
+
+  const tmp = `${p}.dsh-rdv-tmp-${Math.random().toString(36).slice(2, 10)}`
+  let bytes = 0
+  const counted = (async function* (): AsyncGenerator<Uint8Array> {
+    for await (const chunk of source) {
+      if (signal?.aborted) throw new FsError('remote file write aborted', 'FS_ABORTED')
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      bytes += buf.length
+      if (maxBytes > 0 && bytes > maxBytes) {
+        throw new FsError(`payload exceeds maxFileBytes (${String(maxBytes)} bytes)`, 'FS_TOO_LARGE')
+      }
+      if (buf.length > 0) yield buf
+    }
+  })()
+  const stream = sftp.createWriteStream(tmp) as unknown as Writable
+  const offAbort = attachAbort(signal, () => {
+    stream.destroy(new FsError('remote file write aborted', 'FS_ABORTED'))
+  })
+  try {
+    try {
+      await pipeline(Readable.from(counted), stream)
+    } catch (err) {
+      if (err instanceof FsError) throw err
+      throw mapSftpError(err as Error, 'write stream')
+    }
+    try {
+      await sftpCall('rename', signal, timeoutMs, (cb) => sftp.rename(tmp, p, cb as never))
+    } catch (err) {
+      // Some servers refuse rename onto an existing file: replace explicitly.
+      try {
+        await sftpCall('unlink', signal, timeoutMs, (cb) => sftp.unlink(p, cb as never))
+        await sftpCall('rename', signal, timeoutMs, (cb) => sftp.rename(tmp, p, cb as never))
+      } catch {
+        throw err
+      }
+    }
+    const stats = await sftpCall<Stats>('stat', signal, timeoutMs, (cb) => sftp.stat(p, cb as never))
+    return { operation: existing ? 'update' : 'create', bytes, version: versionOf(stats) }
+  } catch (err) {
+    stream.destroy()
+    await removeRemoteTemp(sftp, tmp, timeoutMs)
+    throw err
+  } finally {
+    offAbort()
   }
 }
 

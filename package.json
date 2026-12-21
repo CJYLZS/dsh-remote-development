@@ -1,6 +1,6 @@
 {
   "name": "dsh-remote-development",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Lightweight remote development for DeepSeek Harness: pick a remote workspace over SSH and let the agent work on it with the SAME local tools — file, shell, and search providers are routed to the remote host by the plugin. No extra model tools, no third-party UI plugin.",
   "license": "MIT",
   "keywords": [
@@ -19,6 +19,9 @@
   },
   "type": "module",
   "main": "lib/index.js",
+  "bin": {
+    "dsh-remote": "./skills/dsh-remote/scripts/dsh-remote.mjs"
+  },
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
@@ -27,6 +30,7 @@
   },
   "files": [
     "lib",
+    "skills",
     "cordis.patch.yml",
     "THIRD-PARTY-NOTICES.md"
   ],

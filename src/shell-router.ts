@@ -233,10 +233,16 @@ export class RoutingBashExecutor extends SandboxBashExecutor {
    * @param ctx - plugin context.
    * @param config - the inherited executor config.
    * @param world - the remote world coordinator.
+   * @param branch - shared remote shell branch (constructed here when absent).
    */
-  constructor(ctx: Context, config: ConstructorParameters<typeof SandboxBashExecutor>[1], world: RemoteWorld) {
+  constructor(
+    ctx: Context,
+    config: ConstructorParameters<typeof SandboxBashExecutor>[1],
+    world: RemoteWorld,
+    branch?: RemoteShellBranch,
+  ) {
     super(ctx, config)
-    this.branch = new RemoteShellBranch(world)
+    this.branch = branch ?? new RemoteShellBranch(world)
   }
 
   override async execute(spec: ShellExecSpec): Promise<ShellExecution> {
@@ -279,15 +285,17 @@ export class RoutingPwshExecutor extends SandboxPwshExecutor {
    * @param config - the inherited executor config.
    * @param world - the remote world coordinator.
    * @param wsl - WSL runtime when this Windows host has a usable distro.
+   * @param branch - shared remote shell branch (constructed here when absent).
    */
   constructor(
     ctx: Context,
     config: ConstructorParameters<typeof SandboxPwshExecutor>[1],
     world: RemoteWorld,
     wsl?: WslRuntime,
+    branch?: RemoteShellBranch,
   ) {
     super(ctx, config)
-    this.branch = new RemoteShellBranch(world)
+    this.branch = branch ?? new RemoteShellBranch(world)
     this.wsl = wsl
   }
 

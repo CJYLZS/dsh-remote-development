@@ -170,7 +170,7 @@ export function resolveMachine(machines: Machine[], query: string, defaultWslDis
  *   keeps its corresponding remote coordinate.
  * @returns the public anchor summary.
  */
-function summarizeAnchor(world: RemoteWorld, anchor: AnchorInfo, remotePath: string = anchor.remoteRoot): RemoteAnchorSummary {
+export function summarizeAnchor(world: RemoteWorld, anchor: AnchorInfo, remotePath: string = anchor.remoteRoot): RemoteAnchorSummary {
   const machine = world.machineForAnchor(anchor)?.machine
   const kind = anchor.meta.kind === 'wsl' ? 'wsl' : 'ssh'
   return {
